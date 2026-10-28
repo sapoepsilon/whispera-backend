@@ -36,7 +36,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::Deserialize;
 use tower_http::trace::TraceLayer;
-use whispera_apns::{ApnsClient, PushKind, PushOutcome, RequestId, SealedBlob};
+use whispera_apns::{ApnsClient, EventId, PushKind, PushOutcome, RequestId, SealedBlob};
 use whispera_auth::{bearer_from_header, AccountAuth, AuthError};
 use whispera_proto::keys::PublicKey;
 use whispera_proto::sign::{self, SignedHeaders};
@@ -168,6 +168,12 @@ pub fn push_kind(req: &NotifyRequest) -> Result<PushKind, &'static str> {
             .and_then(RequestId::parse)
             .ok_or(BAD)
     };
+    let event_id = || {
+        req.request_id
+            .as_deref()
+            .and_then(EventId::parse)
+            .ok_or(BAD)
+    };
     Ok(match req.kind {
         None => PushKind::Legacy,
         Some(NotifyKind::Approval) => PushKind::Approval {
@@ -179,6 +185,17 @@ pub fn push_kind(req: &NotifyRequest) -> Result<PushKind, &'static str> {
         },
         Some(NotifyKind::ApprovalResolved) => PushKind::Resolved {
             request_id: request_id()?,
+        },
+        Some(NotifyKind::AgentEvent) => PushKind::AgentEvent {
+            event_id: event_id()?,
+            sealed: req
+                .sealed
+                .as_deref()
+                .and_then(SealedBlob::parse)
+                .ok_or(BAD)?,
+        },
+        Some(NotifyKind::AgentEventResolved) => PushKind::AgentEventResolved {
+            event_id: event_id()?,
         },
     })
 }
@@ -723,14 +740,17 @@ async fn notify(
             "notify quota exceeded for this device",
         ));
     }
-    // Only a Mac may raise or resolve approval alerts; a phone (or any other
-    // same-account device) must not be able to spoof them.
-    if matches!(kind, PushKind::Approval { .. } | PushKind::Resolved { .. })
-        && dev.platform != "macos"
-    {
+    // Only a Mac may raise or resolve approval and agent alerts; a phone (or
+    // any other same-account device) must not be able to spoof them.
+    let mac_only = match kind {
+        PushKind::Approval { .. } | PushKind::Resolved { .. } => Some("approval"),
+        PushKind::AgentEvent { .. } | PushKind::AgentEventResolved { .. } => Some("agent event"),
+        _ => None,
+    };
+    if let (Some(what), false) = (mac_only, dev.platform == "macos") {
         return Err(ApiError::new(
             ErrorCode::Forbidden,
-            "only a macos device may send approval pushes",
+            format!("only a macos device may send {what} pushes"),
         ));
     }
     let target = match state.store.get_device(&req.device_id).await? {

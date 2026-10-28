@@ -2,7 +2,7 @@
 //! `[apns] sandbox_url` / `production_url` pointing at `whispera-apns-mock`,
 //! signs real ES256 provider tokens with a throwaway P-256 key generated here
 //! (never committed) and delivers legacy, approval (generic and named) and
-//! approval.resolved pushes. The mock verifies every JWT and records JSONL.
+//! approval.resolved pushes, plus agent.event and agent.event.resolved. The mock verifies every JWT and records JSONL.
 
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -21,6 +21,7 @@ const PHONE_TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4
 const PROD_TOKEN: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f";
 const DEAD_TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbdeadbeef";
 const REQ_ID: &str = "apr_e2e0a1b2c3d4";
+const EVT_ID: &str = "evt_e2e0a1b2c3d4";
 const SEALED: &str = "q83vASNFZ4kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 struct Server(Child);
@@ -224,6 +225,17 @@ production_url = "http://{mock_addr}/production"
             "sent",
         ),
         (
+            &phone,
+            json!({"device_id": phone.id, "kind": "agent.event", "request_id": EVT_ID,
+                   "sealed": SEALED}),
+            "sent",
+        ),
+        (
+            &phone,
+            json!({"device_id": phone.id, "kind": "agent.event.resolved", "request_id": EVT_ID}),
+            "sent",
+        ),
+        (
             &prod,
             json!({"device_id": prod.id, "kind": "approval", "request_id": REQ_ID}),
             "sent",
@@ -273,6 +285,12 @@ production_url = "http://{mock_addr}/production"
                "wl": {"kind": "approval", "request_id": REQ_ID, "sealed": SEALED}}),
         json!({"aps": {"content-available": 1},
                "wl": {"kind": "approval.resolved", "request_id": REQ_ID}}),
+        json!({"aps": {"alert": {"title": "Whispera", "body": "Agent update"},
+                       "sound": "default", "mutable-content": 1,
+                       "category": "WL_AGENT", "thread-id": "wl-agents"},
+               "wl": {"kind": "agent.event", "request_id": EVT_ID, "sealed": SEALED}}),
+        json!({"aps": {"content-available": 1},
+               "wl": {"kind": "agent.event.resolved", "request_id": EVT_ID}}),
         json!({"aps": generic_aps, "wl": {"kind": "approval", "request_id": REQ_ID}}),
         json!({"aps": generic_aps, "wl": {"kind": "approval", "request_id": REQ_ID}}),
     ];
@@ -281,6 +299,8 @@ production_url = "http://{mock_addr}/production"
         (PHONE_TOKEN, "sandbox", "alert", "10", Some(REQ_ID), 300),
         (PHONE_TOKEN, "sandbox", "alert", "10", Some(REQ_ID), 300),
         (PHONE_TOKEN, "sandbox", "background", "5", None, 300),
+        (PHONE_TOKEN, "sandbox", "alert", "10", Some(EVT_ID), 3600),
+        (PHONE_TOKEN, "sandbox", "background", "5", None, 3600),
         (PROD_TOKEN, "production", "alert", "10", Some(REQ_ID), 300),
         (DEAD_TOKEN, "sandbox", "alert", "10", Some(REQ_ID), 300),
     ];

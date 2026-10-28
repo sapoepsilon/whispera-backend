@@ -116,9 +116,10 @@ Discovery and JWKS URLs must be `https` (plain `http` is allowed only for loopba
 Push is optional; without `APNS_*` (or an `[apns]` TOML section) it is disabled
 and `/v1/notify` answers `{"push":"unconfigured"}`. With it, the server signs an
 ES256 provider token (cached ~50 min) and talks HTTP/2 to Apple. Payloads are
-built only from a typed push kind (legacy alert, approval, approval.resolved):
-fixed strings plus a validated `request_id` and, for named approvals, an opaque
-end-to-end sealed blob the server cannot read. No free text from a request ever
+built only from a typed push kind (legacy alert, approval, approval.resolved,
+agent.event, agent.event.resolved): fixed strings plus a validated `request_id`
+and, for named approvals and agent events, an opaque end-to-end sealed blob the
+server cannot read. No free text from a request ever
 reaches a push. Tokens Apple reports as unregistered (`410`, `BadDeviceToken`)
 are deleted. The key is never logged.
 
@@ -227,7 +228,7 @@ All bodies are JSON. Errors use one envelope:
 | `GET /v1/relay/messages?after=N&limit=L&wait=S` | device | — | `200 {"messages":[{"seq","from","ciphertext","created_at","expires_at"}]}`; with `wait`, long-polls up to S s (max 30) |
 | `POST /v1/relay/ack` | device | `{"up_to_seq":N}` | `200 {"deleted":n}` |
 | `GET /v1/relay/stream?after=N` | device | — | `text/event-stream`: `event: message`, `id: <seq>`, `data: <message JSON>`; resumes from `Last-Event-ID`; ends when the device is revoked |
-| `POST /v1/notify` | device | `{"device_id":"dev_…","kind"?:"approval"\|"approval.resolved","request_id"?:"apr_[a-z0-9]{8,64}","sealed"?:"<std base64 ≤ 2048, kind approval only>"}`; unknown fields rejected | `200 {"push":"sent"\|"unconfigured"\|"no_token"\|"failed"}`; `400 bad_request` on a bad combination or format; `404` if not an active device of the same account |
+| `POST /v1/notify` | device | `{"device_id":"dev_…","kind"?:"approval"\|"approval.resolved"\|"agent.event"\|"agent.event.resolved","request_id"?:"apr_[a-z0-9]{8,64}" (approval kinds) or "evt_[a-z0-9]{8,64}" (agent kinds),"sealed"?:"<std base64 ≤ 2048; optional for approval, required for agent.event, not allowed otherwise>"}`; unknown fields rejected | `200 {"push":"sent"\|"unconfigured"\|"no_token"\|"failed"}`; `400 bad_request` on a bad combination or format; `403` if a non-`macos` device sends an approval or agent kind; `404` if not an active device of the same account |
 
 `/v1/notify` APNs payloads (`kind` absent = legacy):
 
@@ -236,6 +237,8 @@ All bodies are JSON. Errors use one envelope:
 | — | `{"aps":{"alert":{"title":"Whispera","body":"You have a new request"},"sound":"default"}}` | `alert`, priority 10, expiration +3600 s |
 | `approval` | `{"aps":{"alert":{"title":"Whispera","body":"Approval requested"},"sound":"default","category":"WL_APPROVAL","thread-id":"wl-approvals"},"wl":{"kind":"approval","request_id":"apr_…"}}`; with `sealed` also `"aps":{"mutable-content":1}` and `"wl":{"sealed":"…"}` | `alert`, priority 10, `apns-collapse-id: <request_id>`, expiration +300 s |
 | `approval.resolved` | `{"aps":{"content-available":1},"wl":{"kind":"approval.resolved","request_id":"apr_…"}}` | `background`, priority 5, expiration +300 s |
+| `agent.event` | `{"aps":{"alert":{"title":"Whispera","body":"Agent update"},"sound":"default","mutable-content":1,"category":"WL_AGENT","thread-id":"wl-agents"},"wl":{"kind":"agent.event","request_id":"evt_…","sealed":"…"}}` | `alert`, priority 10, `apns-collapse-id: <request_id>`, expiration +3600 s |
+| `agent.event.resolved` | `{"aps":{"content-available":1},"wl":{"kind":"agent.event.resolved","request_id":"evt_…"}}` | `background`, priority 5, expiration +3600 s |
 
 A device object:
 

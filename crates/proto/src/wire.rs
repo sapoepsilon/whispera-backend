@@ -169,6 +169,13 @@ pub enum NotifyKind {
     /// clears the banner).
     #[serde(rename = "approval.resolved")]
     ApprovalResolved,
+    /// An agent finished a turn, its subagents finished, or it stopped
+    /// (visible alert; the text is always sealed).
+    #[serde(rename = "agent.event")]
+    AgentEvent,
+    /// The agent event no longer applies (silent background push).
+    #[serde(rename = "agent.event.resolved")]
+    AgentEventResolved,
 }
 
 impl NotifyKind {
@@ -176,21 +183,40 @@ impl NotifyKind {
         match self {
             NotifyKind::Approval => "approval",
             NotifyKind::ApprovalResolved => "approval.resolved",
+            NotifyKind::AgentEvent => "agent.event",
+            NotifyKind::AgentEventResolved => "agent.event.resolved",
         }
+    }
+
+    /// True for the agent-event kinds (ids are `evt_…`).
+    pub fn is_agent_event(self) -> bool {
+        matches!(
+            self,
+            NotifyKind::AgentEvent | NotifyKind::AgentEventResolved
+        )
     }
 }
 
 /// Longest accepted `sealed` blob (characters of standard base64).
 pub const MAX_SEALED_CHARS: usize = 2048;
 
-/// `^apr_[a-z0-9]{8,64}$`.
-pub fn is_valid_request_id(s: &str) -> bool {
-    s.strip_prefix("apr_").is_some_and(|rest| {
+fn is_lower_alnum_id(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix).is_some_and(|rest| {
         (8..=64).contains(&rest.len())
             && rest
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     })
+}
+
+/// `^apr_[a-z0-9]{8,64}$`.
+pub fn is_valid_request_id(s: &str) -> bool {
+    is_lower_alnum_id(s, "apr_")
+}
+
+/// `^evt_[a-z0-9]{8,64}$` (agent event ids).
+pub fn is_valid_event_id(s: &str) -> bool {
+    is_lower_alnum_id(s, "evt_")
 }
 
 /// Non-empty, at most [`MAX_SEALED_CHARS`] characters, canonical standard
@@ -230,18 +256,52 @@ impl NotifyRequest {
                 let Some(id) = self.request_id.as_deref() else {
                     return Err("request_id is required with kind");
                 };
-                if !is_valid_request_id(id) {
+                if kind.is_agent_event() {
+                    if !is_valid_event_id(id) {
+                        return Err("request_id must match ^evt_[a-z0-9]{8,64}$");
+                    }
+                } else if !is_valid_request_id(id) {
                     return Err("request_id must match ^apr_[a-z0-9]{8,64}$");
                 }
-                if let Some(sealed) = self.sealed.as_deref() {
-                    if kind != NotifyKind::Approval {
-                        return Err("sealed is only allowed with kind \"approval\"");
+                match (kind, self.sealed.as_deref()) {
+                    (NotifyKind::AgentEvent, None) => {
+                        return Err("sealed is required with kind \"agent.event\"");
                     }
-                    if !is_valid_sealed(sealed) {
-                        return Err("sealed must be standard base64, at most 2048 characters");
+                    (NotifyKind::Approval | NotifyKind::AgentEvent, Some(sealed)) => {
+                        if !is_valid_sealed(sealed) {
+                            return Err("sealed must be standard base64, at most 2048 characters");
+                        }
                     }
+                    (_, Some(_)) => {
+                        return Err(
+                            "sealed is only allowed with kind \"approval\" or \"agent.event\"",
+                        );
+                    }
+                    (_, None) => {}
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+/// Largest accepted [`DeviceAlerts::mac_unreachable_minutes`] (one day).
+pub const MAX_MAC_UNREACHABLE_MINUTES: u32 = 1440;
+
+/// `PUT /v1/device/alerts` body and response (WL1-signed): the calling
+/// device's relay-side alert preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAlerts {
+    /// Push this device once when a Mac of the account has been unreachable
+    /// this many minutes. `0` = off (the default).
+    pub mac_unreachable_minutes: u32,
+}
+
+impl DeviceAlerts {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.mac_unreachable_minutes > MAX_MAC_UNREACHABLE_MINUTES {
+            return Err("mac_unreachable_minutes must be 0..=1440");
         }
         Ok(())
     }
@@ -316,6 +376,40 @@ mod tests {
             assert!(ok(bad.clone()).is_err(), "{bad}");
         }
         assert!(is_valid_sealed(&"A".repeat(2048)));
+
+        // Agent events: evt_ ids, sealed required for agent.event, forbidden on resolved.
+        let evt = "evt_0123abcd";
+        assert!(ok(
+            json!({"device_id": "dev_x", "kind": "agent.event", "request_id": evt,
+                          "sealed": "AAECAw=="})
+        )
+        .is_ok());
+        assert!(
+            ok(json!({"device_id": "dev_x", "kind": "agent.event.resolved",
+                          "request_id": format!("evt_{}", "z".repeat(64))}))
+            .is_ok()
+        );
+        for bad in [
+            json!({"device_id": "dev_x", "kind": "agent.event", "request_id": evt}),
+            json!({"device_id": "dev_x", "kind": "agent.event", "request_id": id,
+                   "sealed": "AAECAw=="}),
+            json!({"device_id": "dev_x", "kind": "approval", "request_id": evt}),
+            json!({"device_id": "dev_x", "kind": "agent.event", "request_id": "evt_short",
+                   "sealed": "AAECAw=="}),
+            json!({"device_id": "dev_x", "kind": "agent.event", "request_id": "evt_ABCDEFGH",
+                   "sealed": "AAECAw=="}),
+            json!({"device_id": "dev_x", "kind": "agent.event",
+                   "request_id": format!("evt_{}", "a".repeat(65)), "sealed": "AAECAw=="}),
+            json!({"device_id": "dev_x", "kind": "agent.event", "request_id": evt,
+                   "sealed": "not base64!"}),
+            json!({"device_id": "dev_x", "kind": "agent.event", "request_id": evt, "sealed": ""}),
+            json!({"device_id": "dev_x", "kind": "agent.event.resolved", "request_id": evt,
+                   "sealed": "AAECAw=="}),
+            json!({"device_id": "dev_x", "kind": "agent.event.resolved"}),
+            json!({"device_id": "dev_x", "kind": "mac.unreachable", "request_id": evt}),
+        ] {
+            assert!(ok(bad.clone()).is_err(), "{bad}");
+        }
         // Legacy shape serializes without the optional fields.
         let r = NotifyRequest {
             device_id: "dev_x".into(),
@@ -360,6 +454,31 @@ mod tests {
             json!({"apns": {"token": "abcd", "env": "dev"}})
         )
         .is_err());
+    }
+
+    #[test]
+    fn device_alerts_shapes() {
+        let a: DeviceAlerts =
+            serde_json::from_value(json!({"mac_unreachable_minutes": 10})).unwrap();
+        assert_eq!(a.mac_unreachable_minutes, 10);
+        assert!(a.validate().is_ok());
+        let max: DeviceAlerts =
+            serde_json::from_value(json!({"mac_unreachable_minutes": 1440})).unwrap();
+        assert!(max.validate().is_ok());
+        let over: DeviceAlerts =
+            serde_json::from_value(json!({"mac_unreachable_minutes": 1441})).unwrap();
+        assert!(over.validate().is_err());
+        for bad in [
+            json!({}),
+            json!({"mac_unreachable_minutes": -1}),
+            json!({"mac_unreachable_minutes": "10"}),
+            json!({"mac_unreachable_minutes": 10, "extra": 1}),
+        ] {
+            assert!(
+                serde_json::from_value::<DeviceAlerts>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -553,6 +553,93 @@ async fn notify_approval_only_from_macos() {
     assert_eq!(app.pusher.kinds.lock().unwrap().len(), 1);
 }
 
+/// `/v1/notify` with `agent.event` (sealed, required) and `agent.event.resolved`
+/// reach the pusher as typed kinds; only a Mac may send them; bad bodies are 400.
+#[tokio::test]
+async fn notify_agent_event_kinds() {
+    let app = app().await;
+    let mac = register(&app, TOKEN, "Mac", json!({})).await;
+    let phone = register(
+        &app,
+        TOKEN,
+        "iPhone",
+        json!({"platform": "ios", "apns": {"token": APNS_B, "env": "sandbox"}}),
+    )
+    .await;
+    let id = "evt_0a1b2c3d4e5f";
+    let sealed = "q83vASNFZ4kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    for body in [
+        json!({"device_id": phone.id, "kind": "agent.event", "request_id": id, "sealed": sealed}),
+        json!({"device_id": phone.id, "kind": "agent.event.resolved", "request_id": id}),
+    ] {
+        let (s, v) = call(&app, mac.req("POST", "/v1/notify", Some(body))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["push"], "sent");
+    }
+    let eid = whispera_apns::EventId::parse(id).unwrap();
+    assert_eq!(
+        app.pusher.kinds.lock().unwrap().as_slice(),
+        &[
+            PushKind::AgentEvent {
+                event_id: eid.clone(),
+                sealed: whispera_apns::SealedBlob::parse(sealed).unwrap(),
+            },
+            PushKind::AgentEventResolved { event_id: eid },
+        ]
+    );
+
+    for (body, needle) in [
+        (
+            json!({"device_id": phone.id, "kind": "agent.event", "request_id": id}),
+            "sealed is required",
+        ),
+        (
+            json!({"device_id": phone.id, "kind": "agent.event",
+                   "request_id": "apr_0a1b2c3d4e5f", "sealed": sealed}),
+            "evt_",
+        ),
+        (
+            json!({"device_id": phone.id, "kind": "approval", "request_id": id}),
+            "apr_",
+        ),
+        (
+            json!({"device_id": phone.id, "kind": "agent.event.resolved", "request_id": id,
+                   "sealed": sealed}),
+            "sealed",
+        ),
+        (
+            json!({"device_id": phone.id, "kind": "agent.event", "request_id": id,
+                   "sealed": sealed, "title": "free text"}),
+            "unknown field",
+        ),
+        (
+            json!({"device_id": phone.id, "kind": "mac.unreachable", "request_id": id}),
+            "unknown variant",
+        ),
+    ] {
+        let (s, v) = call(&app, mac.req("POST", "/v1/notify", Some(body.clone()))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body} -> {v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(needle), "{body} -> {msg}");
+    }
+
+    // A same-account phone cannot spoof agent events.
+    let attacker = register(&app, TOKEN, "Attacker", json!({"platform": "ios"})).await;
+    for body in [
+        json!({"device_id": phone.id, "kind": "agent.event", "request_id": id, "sealed": sealed}),
+        json!({"device_id": phone.id, "kind": "agent.event.resolved", "request_id": id}),
+    ] {
+        let (s, v) = call(&app, attacker.req("POST", "/v1/notify", Some(body))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["error"]["code"], "forbidden");
+    }
+    assert_eq!(
+        app.pusher.kinds.lock().unwrap().len(),
+        2,
+        "no push on 400/403"
+    );
+}
+
 /// M8: `/v1/notify` has a per-sender-device quota (burst 10), answering 429.
 #[tokio::test]
 async fn notify_per_device_quota() {

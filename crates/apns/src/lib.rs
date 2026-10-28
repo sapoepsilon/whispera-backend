@@ -24,8 +24,9 @@ use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::DecodePrivateKey as _;
 use tokio::sync::Mutex;
 
+use whispera_proto::sign::is_valid_device_id;
 pub use whispera_proto::wire::ApnsEnv;
-use whispera_proto::wire::{is_valid_request_id, is_valid_sealed};
+use whispera_proto::wire::{is_valid_event_id, is_valid_request_id, is_valid_sealed};
 
 /// Production APNs endpoint.
 pub const PRODUCTION_URL: &str = "https://api.push.apple.com";
@@ -51,6 +52,46 @@ pub const APPROVAL_EXPIRATION_SECS: i64 = 300;
 pub const APPROVAL_CATEGORY: &str = "WL_APPROVAL";
 /// `thread-id` grouping approval alerts.
 pub const APPROVAL_THREAD_ID: &str = "wl-approvals";
+
+/// `apns-expiration` for agent-event and Mac-reachability pushes.
+pub const AGENT_EXPIRATION_SECS: i64 = 3600;
+
+/// Notification category for agent events (turn done, subagents done, stopped).
+pub const AGENT_CATEGORY: &str = "WL_AGENT";
+/// `thread-id` the relay sets on agent alerts (the phone's extension
+/// regroups them per agent from the sealed plaintext).
+pub const AGENT_THREAD_ID: &str = "wl-agents";
+
+/// Notification category for "Mac unreachable" alerts.
+pub const MAC_CATEGORY: &str = "WL_MAC";
+/// `thread-id` grouping "Mac unreachable" alerts.
+pub const MAC_THREAD_ID: &str = "wl-mac";
+
+/// An agent event id, validated against `^evt_[a-z0-9]{8,64}$`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventId(String);
+
+impl EventId {
+    pub fn parse(s: &str) -> Option<Self> {
+        is_valid_event_id(s).then(|| EventId(s.to_owned()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A device id (`dev_…`), validated so it is safe to embed in a payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceId(String);
+
+impl DeviceId {
+    pub fn parse(s: &str) -> Option<Self> {
+        is_valid_device_id(s).then(|| DeviceId(s.to_owned()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// An approval request id, validated against `^apr_[a-z0-9]{8,64}$`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,12 +140,29 @@ pub enum PushKind {
     },
     /// The approval was resolved elsewhere: silent background push.
     Resolved { request_id: RequestId },
+    /// An agent event (turn done, subagents done, stopped). Always sealed.
+    AgentEvent {
+        event_id: EventId,
+        sealed: SealedBlob,
+    },
+    /// The agent event no longer applies: silent background push.
+    AgentEventResolved { event_id: EventId },
+    /// A Mac of the account has not been seen for a while (relay-generated).
+    MacUnreachable { device_id: DeviceId },
+    /// That Mac is back: silent background push.
+    MacReachable { device_id: DeviceId },
 }
 
 impl PushKind {
-    /// Short name for logs: `legacy`, `approval`, `approval.named`, `approval.resolved`.
+    /// Short name for logs: `legacy`, `approval`, `approval.named`,
+    /// `approval.resolved`, `agent.event`, `agent.event.resolved`,
+    /// `mac.unreachable`, `mac.reachable`.
     pub fn label(&self) -> &'static str {
         match self {
+            PushKind::AgentEvent { .. } => "agent.event",
+            PushKind::AgentEventResolved { .. } => "agent.event.resolved",
+            PushKind::MacUnreachable { .. } => "mac.unreachable",
+            PushKind::MacReachable { .. } => "mac.reachable",
             PushKind::Legacy => "legacy",
             PushKind::Approval { sealed: None, .. } => "approval",
             PushKind::Approval {
@@ -140,30 +198,83 @@ impl PushKind {
                 "wl": {"kind": "approval.resolved", "request_id": request_id.as_str()},
             })
             .to_string(),
+            PushKind::AgentEvent { event_id, sealed } => json!({
+                "aps": {
+                    "alert": {"title": "Whispera", "body": "Agent update"},
+                    "sound": "default",
+                    "mutable-content": 1,
+                    "category": AGENT_CATEGORY,
+                    "thread-id": AGENT_THREAD_ID,
+                },
+                "wl": {
+                    "kind": "agent.event",
+                    "request_id": event_id.as_str(),
+                    "sealed": sealed.as_str(),
+                },
+            })
+            .to_string(),
+            PushKind::AgentEventResolved { event_id } => json!({
+                "aps": {"content-available": 1},
+                "wl": {"kind": "agent.event.resolved", "request_id": event_id.as_str()},
+            })
+            .to_string(),
+            PushKind::MacUnreachable { device_id } => json!({
+                "aps": {
+                    "alert": {
+                        "title": "Whispera",
+                        "body": "Your Mac hasn't been reachable for a while",
+                    },
+                    "sound": "default",
+                    "category": MAC_CATEGORY,
+                    "thread-id": MAC_THREAD_ID,
+                },
+                "wl": {"kind": "mac.unreachable", "device_id": device_id.as_str()},
+            })
+            .to_string(),
+            PushKind::MacReachable { device_id } => json!({
+                "aps": {"content-available": 1},
+                "wl": {"kind": "mac.reachable", "device_id": device_id.as_str()},
+            })
+            .to_string(),
         }
+    }
+
+    fn is_background(&self) -> bool {
+        matches!(
+            self,
+            PushKind::Resolved { .. }
+                | PushKind::AgentEventResolved { .. }
+                | PushKind::MacReachable { .. }
+        )
     }
 
     /// `apns-push-type`.
     pub fn push_type(&self) -> &'static str {
-        match self {
-            PushKind::Resolved { .. } => "background",
-            _ => "alert",
+        if self.is_background() {
+            "background"
+        } else {
+            "alert"
         }
     }
 
     /// `apns-priority` (background pushes must use 5).
     pub fn priority(&self) -> &'static str {
-        match self {
-            PushKind::Resolved { .. } => "5",
-            _ => "10",
+        if self.is_background() {
+            "5"
+        } else {
+            "10"
         }
     }
 
-    /// `apns-collapse-id`: the request id for approval alerts, so a re-push of
-    /// the same request replaces the banner instead of stacking.
-    pub fn collapse_id(&self) -> Option<&str> {
+    /// `apns-collapse-id` for alerts, so a re-push of the same request, event
+    /// or outage replaces the banner instead of stacking: the request id for
+    /// approvals, the event id for agent events, `mac-<device id>` for
+    /// "Mac unreachable".
+    pub fn collapse_id(&self) -> Option<String> {
         match self {
-            PushKind::Approval { request_id, .. } => Some(request_id.as_str()),
+            PushKind::Approval { request_id, .. } => Some(request_id.as_str().to_owned()),
+            PushKind::AgentEvent { event_id, .. } => Some(event_id.as_str().to_owned()),
+            PushKind::MacUnreachable { device_id } => Some(format!("mac-{}", device_id.as_str())),
             _ => None,
         }
     }
@@ -172,7 +283,11 @@ impl PushKind {
     pub fn expiration_secs(&self) -> i64 {
         match self {
             PushKind::Legacy => EXPIRATION_SECS,
-            _ => APPROVAL_EXPIRATION_SECS,
+            PushKind::Approval { .. } | PushKind::Resolved { .. } => APPROVAL_EXPIRATION_SECS,
+            PushKind::AgentEvent { .. }
+            | PushKind::AgentEventResolved { .. }
+            | PushKind::MacUnreachable { .. }
+            | PushKind::MacReachable { .. } => AGENT_EXPIRATION_SECS,
         }
     }
 }
@@ -624,6 +739,12 @@ mod unit {
         assert!(RequestId::parse("hello world").is_none());
         assert!(SealedBlob::parse("AAECAw==").is_some());
         assert!(SealedBlob::parse("not base64!").is_none());
+        assert!(EventId::parse("evt_0123abcd").is_some());
+        assert!(EventId::parse("apr_0123abcd").is_none());
+        assert!(EventId::parse("evt_\"}x\"").is_none());
+        assert!(RequestId::parse("evt_0123abcd").is_none());
+        assert!(DeviceId::parse(&whispera_proto::sign::new_device_id()).is_some());
+        assert!(DeviceId::parse("dev_\"}").is_none());
         assert_eq!(
             format!("{:?}", SealedBlob::parse("AAECAw==").unwrap()),
             "SealedBlob(8 chars)"

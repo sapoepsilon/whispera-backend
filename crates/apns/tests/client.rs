@@ -14,8 +14,8 @@ use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::{EncodePrivateKey as _, LineEnding};
 use whispera_apns::{
-    ApnsClient, ApnsConfig, ApnsEnv, ApnsError, Clock, PushKind, PushOutcome, RequestId,
-    SealedBlob, SecretKey, PAYLOAD,
+    ApnsClient, ApnsConfig, ApnsEnv, ApnsError, Clock, DeviceId, EventId, PushKind, PushOutcome,
+    RequestId, SealedBlob, SecretKey, PAYLOAD,
 };
 
 const KEY_ID: &str = "ABC123DEFG";
@@ -317,6 +317,103 @@ async fn resolved_is_silent_background() {
         serde_json::json!({
             "apns-topic": TOPIC, "apns-push-type": "background", "apns-priority": "5",
             "apns-expiration": (T0 + 300).to_string(),
+        })
+    );
+}
+
+const EVT_ID: &str = "evt_0a1b2c3d4e5f";
+const MAC_ID: &str = "dev_abcdefghijklmnopqrstuvwx";
+
+#[tokio::test]
+async fn agent_event_payload_and_headers() {
+    let (payload, headers) = send_kind(PushKind::AgentEvent {
+        event_id: EventId::parse(EVT_ID).unwrap(),
+        sealed: SealedBlob::parse(SEALED).unwrap(),
+    })
+    .await;
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "aps": {"alert": {"title": "Whispera", "body": "Agent update"},
+                    "sound": "default", "mutable-content": 1,
+                    "category": "WL_AGENT", "thread-id": "wl-agents"},
+            "wl": {"kind": "agent.event", "request_id": EVT_ID, "sealed": SEALED},
+        })
+    );
+    assert_eq!(
+        headers,
+        serde_json::json!({
+            "apns-topic": TOPIC, "apns-push-type": "alert", "apns-priority": "10",
+            "apns-collapse-id": EVT_ID, "apns-expiration": (T0 + 3600).to_string(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn agent_event_resolved_is_silent_background() {
+    let (payload, headers) = send_kind(PushKind::AgentEventResolved {
+        event_id: EventId::parse(EVT_ID).unwrap(),
+    })
+    .await;
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "aps": {"content-available": 1},
+            "wl": {"kind": "agent.event.resolved", "request_id": EVT_ID},
+        })
+    );
+    assert_eq!(
+        headers,
+        serde_json::json!({
+            "apns-topic": TOPIC, "apns-push-type": "background", "apns-priority": "5",
+            "apns-expiration": (T0 + 3600).to_string(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn mac_unreachable_payload_and_headers() {
+    let (payload, headers) = send_kind(PushKind::MacUnreachable {
+        device_id: DeviceId::parse(MAC_ID).unwrap(),
+    })
+    .await;
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "aps": {"alert": {"title": "Whispera",
+                              "body": "Your Mac hasn't been reachable for a while"},
+                    "sound": "default", "category": "WL_MAC", "thread-id": "wl-mac"},
+            "wl": {"kind": "mac.unreachable", "device_id": MAC_ID},
+        })
+    );
+    assert_eq!(
+        headers,
+        serde_json::json!({
+            "apns-topic": TOPIC, "apns-push-type": "alert", "apns-priority": "10",
+            "apns-collapse-id": format!("mac-{MAC_ID}"),
+            "apns-expiration": (T0 + 3600).to_string(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn mac_reachable_is_silent_background() {
+    let (payload, headers) = send_kind(PushKind::MacReachable {
+        device_id: DeviceId::parse(MAC_ID).unwrap(),
+    })
+    .await;
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "aps": {"content-available": 1},
+            "wl": {"kind": "mac.reachable", "device_id": MAC_ID},
+        })
+    );
+    assert_eq!(
+        headers,
+        serde_json::json!({
+            "apns-topic": TOPIC, "apns-push-type": "background", "apns-priority": "5",
+            "apns-expiration": (T0 + 3600).to_string(),
         })
     );
 }

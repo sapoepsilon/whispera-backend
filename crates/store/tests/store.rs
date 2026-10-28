@@ -199,3 +199,109 @@ async fn mailbox_seq_ack_and_expiry_on(s: Store) {
         .unwrap();
     assert!(next > seqs[2]);
 }
+
+#[tokio::test]
+async fn mac_unreachable_bookkeeping() {
+    let (_d, all) = stores().await;
+    for s in all {
+        mac_unreachable_bookkeeping_on(s).await;
+    }
+}
+
+async fn mac_unreachable_bookkeeping_on(s: Store) {
+    let acc = s.upsert_account("iss", "sub", 1).await.unwrap();
+    let other = s.upsert_account("iss", "x", 1).await.unwrap();
+    let mac = Device {
+        platform: "macos".into(),
+        apns_token: None,
+        apns_env: None,
+        ..device("dev_mac", &acc.id)
+    };
+    s.insert_device(&mac).await.unwrap();
+    s.insert_device(&device("dev_phone", &acc.id))
+        .await
+        .unwrap();
+    s.insert_device(&device("dev_quiet", &acc.id))
+        .await
+        .unwrap();
+    s.insert_device(&device("dev_far", &other.id))
+        .await
+        .unwrap();
+
+    // Defaults: off, never seen; an unseen Mac is not watched.
+    assert_eq!(
+        s.mac_unreachable_minutes("dev_phone").await.unwrap(),
+        Some(0)
+    );
+    assert_eq!(s.mac_unreachable_minutes("dev_nope").await.unwrap(), None);
+    assert_eq!(s.last_seen("dev_mac").await.unwrap(), None);
+    s.touch_last_seen("dev_mac", 100).await.unwrap();
+    s.touch_last_seen("dev_mac", 50).await.unwrap();
+    assert_eq!(s.last_seen("dev_mac").await.unwrap(), Some(100));
+    assert!(
+        s.watched_macs().await.unwrap().is_empty(),
+        "nobody opted in"
+    );
+
+    // Opt in (another account's opt-in does not count).
+    assert!(s.set_mac_unreachable_minutes("dev_far", 5).await.unwrap());
+    assert!(s.watched_macs().await.unwrap().is_empty());
+    assert!(s
+        .set_mac_unreachable_minutes("dev_phone", 10)
+        .await
+        .unwrap());
+    assert!(!s.set_mac_unreachable_minutes("dev_nope", 10).await.unwrap());
+    let w = s.watched_macs().await.unwrap();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].id, "dev_mac");
+    assert_eq!(w[0].last_seen_at, 100);
+    let subs = s.alert_subscribers(&acc.id, "dev_mac").await.unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].id, "dev_phone");
+    assert_eq!(subs[0].mac_unreachable_minutes, 10);
+    assert_eq!(subs[0].apns_token, "abcd");
+
+    // One outstanding alert per pair.
+    assert!(s
+        .insert_unreachable_alert("dev_mac", "dev_phone", 700)
+        .await
+        .unwrap());
+    assert!(!s
+        .insert_unreachable_alert("dev_mac", "dev_phone", 800)
+        .await
+        .unwrap());
+    assert_eq!(
+        s.unreachable_alerts("dev_mac").await.unwrap(),
+        vec![("dev_phone".to_string(), 700)]
+    );
+    // Opting out clears that phone's outstanding alerts.
+    assert!(s.set_mac_unreachable_minutes("dev_phone", 0).await.unwrap());
+    assert!(s.unreachable_alerts("dev_mac").await.unwrap().is_empty());
+    assert!(s.watched_macs().await.unwrap().is_empty());
+
+    assert!(s
+        .set_mac_unreachable_minutes("dev_phone", 10)
+        .await
+        .unwrap());
+    assert!(s
+        .insert_unreachable_alert("dev_mac", "dev_phone", 700)
+        .await
+        .unwrap());
+    s.delete_unreachable_alert("dev_mac", "dev_phone")
+        .await
+        .unwrap();
+    assert!(s.unreachable_alerts("dev_mac").await.unwrap().is_empty());
+
+    // Revoking either side drops outstanding alerts.
+    assert!(s
+        .insert_unreachable_alert("dev_mac", "dev_phone", 700)
+        .await
+        .unwrap());
+    assert!(s.revoke_device(&acc.id, "dev_phone", 900).await.unwrap());
+    assert!(s.unreachable_alerts("dev_mac").await.unwrap().is_empty());
+    assert!(s
+        .alert_subscribers(&acc.id, "dev_mac")
+        .await
+        .unwrap()
+        .is_empty());
+}

@@ -2,7 +2,8 @@
 //!
 //! One [`Store`] wraps an `sqlx` pool over SQLite (default feature `sqlite`) or
 //! Postgres (feature `postgres`), selected at runtime from the database URL.
-//! Three tables: `accounts`, `devices` and `mailbox` (see `migrations/`).
+//! Four tables: `accounts`, `devices`, `mailbox` and `unreachable_alerts`
+//! (see `migrations/`).
 //!
 //! The mailbox holds opaque sealed blobs only; this crate never looks inside.
 //! Every query uses `$N` placeholders, which both backends accept.
@@ -100,6 +101,23 @@ pub struct NewMessage<'a> {
 pub struct MailboxUsage {
     pub messages: i64,
     pub bytes: i64,
+}
+
+/// A macos device the "Mac unreachable" watcher looks at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedMac {
+    pub id: String,
+    pub account_id: String,
+    pub last_seen_at: i64,
+}
+
+/// A device that opted in to "Mac unreachable" alerts and can be pushed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertSubscriber {
+    pub id: String,
+    pub mac_unreachable_minutes: i64,
+    pub apns_token: String,
+    pub apns_env: String,
 }
 
 static SQLITE_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -299,6 +317,12 @@ impl Store {
                 .bind(device_id)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(
+                "DELETE FROM unreachable_alerts WHERE mac_device = $1 OR phone_device = $1",
+            )
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(n > 0)
@@ -334,6 +358,158 @@ impl Store {
         .bind(token)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    // ---- "Mac unreachable" alerts ----
+
+    /// Set an active device's alert threshold in minutes (0 = off). Returns
+    /// false if the device is unknown or revoked.
+    pub async fn set_mac_unreachable_minutes(&self, device_id: &str, minutes: i64) -> Result<bool> {
+        let n = sqlx::query(
+            "UPDATE devices SET mac_unreachable_minutes = $1 WHERE id = $2 AND revoked_at IS NULL",
+        )
+        .bind(minutes)
+        .bind(device_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if n > 0 && minutes == 0 {
+            sqlx::query("DELETE FROM unreachable_alerts WHERE phone_device = $1")
+                .bind(device_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(n > 0)
+    }
+
+    /// A device's alert threshold in minutes, `None` if the device is unknown.
+    pub async fn mac_unreachable_minutes(&self, device_id: &str) -> Result<Option<i64>> {
+        sqlx::query("SELECT mac_unreachable_minutes FROM devices WHERE id = $1")
+            .bind(device_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|r| r.try_get("mac_unreachable_minutes").map_err(Into::into))
+            .transpose()
+    }
+
+    /// Record that a device was seen at `at` (never moves the time backwards).
+    pub async fn touch_last_seen(&self, device_id: &str, at: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE devices SET last_seen_at = $1 \
+             WHERE id = $2 AND (last_seen_at IS NULL OR last_seen_at < $1)",
+        )
+        .bind(at)
+        .bind(device_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// When a device was last seen, if ever.
+    pub async fn last_seen(&self, device_id: &str) -> Result<Option<i64>> {
+        Ok(
+            sqlx::query("SELECT last_seen_at FROM devices WHERE id = $1")
+                .bind(device_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|r| r.try_get::<Option<i64>, _>("last_seen_at"))
+                .transpose()?
+                .flatten(),
+        )
+    }
+
+    /// Active macos devices that have been seen at least once and either have
+    /// an opted-in device in their account or an outstanding alert.
+    pub async fn watched_macs(&self) -> Result<Vec<WatchedMac>> {
+        sqlx::query(
+            "SELECT m.id, m.account_id, m.last_seen_at FROM devices m \
+             WHERE m.platform = 'macos' AND m.revoked_at IS NULL AND m.last_seen_at IS NOT NULL \
+             AND (EXISTS (SELECT 1 FROM devices p WHERE p.account_id = m.account_id \
+                          AND p.id <> m.id AND p.revoked_at IS NULL \
+                          AND p.mac_unreachable_minutes > 0) \
+                  OR EXISTS (SELECT 1 FROM unreachable_alerts a WHERE a.mac_device = m.id)) \
+             ORDER BY m.id",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(WatchedMac {
+                id: r.try_get("id")?,
+                account_id: r.try_get("account_id")?,
+                last_seen_at: r.try_get("last_seen_at")?,
+            })
+        })
+        .collect()
+    }
+
+    /// Active devices of `account_id` (other than `except`) that opted in and
+    /// have an APNs token.
+    pub async fn alert_subscribers(
+        &self,
+        account_id: &str,
+        except: &str,
+    ) -> Result<Vec<AlertSubscriber>> {
+        sqlx::query(
+            "SELECT id, mac_unreachable_minutes, apns_token, apns_env FROM devices \
+             WHERE account_id = $1 AND id <> $2 AND revoked_at IS NULL \
+             AND mac_unreachable_minutes > 0 AND apns_token IS NOT NULL AND apns_env IS NOT NULL \
+             ORDER BY created_at, id",
+        )
+        .bind(account_id)
+        .bind(except)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(AlertSubscriber {
+                id: r.try_get("id")?,
+                mac_unreachable_minutes: r.try_get("mac_unreachable_minutes")?,
+                apns_token: r.try_get("apns_token")?,
+                apns_env: r.try_get("apns_env")?,
+            })
+        })
+        .collect()
+    }
+
+    /// Outstanding outage alerts for a Mac: `(phone device id, sent_at)`.
+    pub async fn unreachable_alerts(&self, mac_device: &str) -> Result<Vec<(String, i64)>> {
+        sqlx::query(
+            "SELECT phone_device, sent_at FROM unreachable_alerts WHERE mac_device = $1 \
+             ORDER BY phone_device",
+        )
+        .bind(mac_device)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get("phone_device")?, r.try_get("sent_at")?)))
+        .collect()
+    }
+
+    /// Remember that `phone` was alerted about `mac` at `at`. Returns false if
+    /// an alert for this pair was already outstanding.
+    pub async fn insert_unreachable_alert(&self, mac: &str, phone: &str, at: i64) -> Result<bool> {
+        Ok(sqlx::query(
+            "INSERT INTO unreachable_alerts (mac_device, phone_device, sent_at) \
+             VALUES ($1, $2, $3) ON CONFLICT (mac_device, phone_device) DO NOTHING",
+        )
+        .bind(mac)
+        .bind(phone)
+        .bind(at)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// Forget the outage alert for `(mac, phone)`.
+    pub async fn delete_unreachable_alert(&self, mac: &str, phone: &str) -> Result<()> {
+        sqlx::query("DELETE FROM unreachable_alerts WHERE mac_device = $1 AND phone_device = $2")
+            .bind(mac)
+            .bind(phone)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

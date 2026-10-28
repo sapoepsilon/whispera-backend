@@ -69,6 +69,7 @@ variables, which win. Empty variables are ignored.
 | `WHISPERA_DATABASE_URL` | `sqlite:///path/db.sqlite` or `postgres://…` | `sqlite://whispera.db` |
 | `WHISPERA_TRUST_PROXY_HEADERS` | Use `CF-Connecting-IP` / `X-Forwarded-For` for rate limiting | `false` |
 | `WHISPERA_RATE_LIMIT_PER_SECOND` / `_BURST` | Per-IP token bucket (0 disables) | `20` / `60` |
+| `WHISPERA_MAC_UNREACHABLE_TICK_SECS` | Period of the "Mac unreachable" watcher (0 disables) | `60` |
 | `WHISPERA_STATIC_TOKENS` | Static-token mode: `account:sha256hex,…` | — |
 | `WHISPERA_OIDC_ISSUER` | OIDC mode: issuer URL | — |
 | `WHISPERA_OIDC_AUDIENCES` | Accepted `aud` values, comma-separated | — |
@@ -223,6 +224,8 @@ All bodies are JSON. Errors use one envelope:
 | `GET /v1/devices` | account | — | `200 {"devices":[device…]}` (revoked ones included, with `revoked_at`) |
 | `DELETE /v1/devices/{id}` | account | — | `204`; `404` if not an active device of this account. Drops its mail and push token, ends its streams. |
 | `GET /v1/device/peers` | device | — | `200 {"devices":[…]}` — the caller's account devices |
+| `GET /v1/device/alerts` | device | — | `200 {"mac_unreachable_minutes":N}` (0 = off, the default) |
+| `PUT /v1/device/alerts` | device | `{"mac_unreachable_minutes":0..1440}`; unknown fields rejected | `200` the stored value; `400` out of range |
 | `PUT /v1/device/apns` | device | `{"apns":{"token":"<64-200 hex>","env":"sandbox"\|"production"}}` or `{"apns":null}` to clear | `200` the caller's device; `400` bad token/env or missing `apns` key |
 | `POST /v1/relay/send` | device | `{"to":"dev_…","ciphertext":"<base64>","ttl_s"?}` | `201 {"seq","expires_at"}`; `404` unknown/revoked/other-account recipient, `413` too large, `429 mailbox_full` |
 | `GET /v1/relay/messages?after=N&limit=L&wait=S` | device | — | `200 {"messages":[{"seq","from","ciphertext","created_at","expires_at"}]}`; with `wait`, long-polls up to S s (max 30) |
@@ -239,6 +242,18 @@ All bodies are JSON. Errors use one envelope:
 | `approval.resolved` | `{"aps":{"content-available":1},"wl":{"kind":"approval.resolved","request_id":"apr_…"}}` | `background`, priority 5, expiration +300 s |
 | `agent.event` | `{"aps":{"alert":{"title":"Whispera","body":"Agent update"},"sound":"default","mutable-content":1,"category":"WL_AGENT","thread-id":"wl-agents"},"wl":{"kind":"agent.event","request_id":"evt_…","sealed":"…"}}` | `alert`, priority 10, `apns-collapse-id: <request_id>`, expiration +3600 s |
 | `agent.event.resolved` | `{"aps":{"content-available":1},"wl":{"kind":"agent.event.resolved","request_id":"evt_…"}}` | `background`, priority 5, expiration +3600 s |
+
+Relay-generated pushes ("Mac unreachable", for devices that opted in with
+`PUT /v1/device/alerts`). A `macos` device counts as seen while it holds
+`/v1/relay/stream` open and whenever it makes a signed request (`devices.last_seen_at`).
+A watcher (every `WHISPERA_MAC_UNREACHABLE_TICK_SECS`) sends each opted-in device of
+the same account one alert per outage once the Mac has been silent for its
+`mac_unreachable_minutes`, and a silent push when the Mac is seen again:
+
+| kind | payload | headers |
+|---|---|---|
+| `mac.unreachable` | `{"aps":{"alert":{"title":"Whispera","body":"Your Mac hasn't been reachable for a while"},"sound":"default","category":"WL_MAC","thread-id":"wl-mac"},"wl":{"kind":"mac.unreachable","device_id":"dev_…"}}` | `alert`, priority 10, `apns-collapse-id: mac-<device_id>`, expiration +3600 s |
+| `mac.reachable` | `{"aps":{"content-available":1},"wl":{"kind":"mac.reachable","device_id":"dev_…"}}` | `background`, priority 5, expiration +3600 s |
 
 A device object:
 

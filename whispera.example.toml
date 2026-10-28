@@ -7,6 +7,7 @@ trust_proxy_headers = false                   # true only behind a proxy that se
 clock_skew_s = 60
 max_devices_per_account = 50
 max_body_bytes = 262144
+mac_unreachable_tick_secs = 60                # "Mac unreachable" watcher period; 0 disables
 
 # Account auth is required (default-closed). Pick ONE.
 

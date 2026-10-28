@@ -17,7 +17,7 @@ use whispera_auth::{
 use whispera_proto::keys::SigningKey;
 use whispera_proto::sign::{new_nonce, SignedHeaders};
 use whispera_proto::wire::ApnsEnv;
-use whispera_server::{now, router, AppState, Pusher, Settings};
+use whispera_server::{mac_unreachable_tick, now, router, AppState, Pusher, Settings, TickReport};
 use whispera_store::Store;
 
 const TOKEN: &str = "wst_test-token-for-integration";
@@ -46,6 +46,7 @@ impl Pusher for FakePusher {
 struct App {
     _dir: tempfile::TempDir,
     router: Router,
+    state: AppState,
     store: Store,
     pusher: Arc<FakePusher>,
 }
@@ -64,7 +65,8 @@ async fn app_with(auth: Arc<dyn AccountAuth>, settings: Settings) -> App {
     );
     App {
         _dir: dir,
-        router: router(state),
+        router: router(state.clone()),
+        state,
         store,
         pusher,
     }
@@ -1304,4 +1306,245 @@ async fn next(body: &mut Body) -> Option<Result<axum::body::Bytes, axum::Error>>
 fn base64_encode(b: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+const OTHER_TOKEN: &str = "wst_other-account-token";
+const APNS_C: &str = "c1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+#[tokio::test]
+async fn device_alerts_roundtrip_and_validation() {
+    let app = app().await;
+    let phone = register(&app, TOKEN, "iPhone", json!({"platform": "ios"})).await;
+    let (s, v) = call(&app, phone.req("GET", "/v1/device/alerts", None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"mac_unreachable_minutes": 0}), "default off");
+    let (s, v) = call(
+        &app,
+        phone.req(
+            "PUT",
+            "/v1/device/alerts",
+            Some(json!({"mac_unreachable_minutes": 10})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"mac_unreachable_minutes": 10}));
+    let (_, v) = call(&app, phone.req("GET", "/v1/device/alerts", None)).await;
+    assert_eq!(v["mac_unreachable_minutes"], 10);
+    for bad in [
+        json!({"mac_unreachable_minutes": 1441}),
+        json!({"mac_unreachable_minutes": -1}),
+        json!({}),
+        json!({"mac_unreachable_minutes": 5, "title": "x"}),
+    ] {
+        let (s, v) = call(
+            &app,
+            phone.req("PUT", "/v1/device/alerts", Some(bad.clone())),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {v}");
+    }
+    // Unsigned is rejected.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/device/alerts")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"mac_unreachable_minutes":1}"#))
+        .unwrap();
+    let (s, _) = call(&app, req).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+fn mac_kinds(app: &App) -> Vec<(String, String)> {
+    let calls = app.pusher.calls.lock().unwrap().clone();
+    let kinds = app.pusher.kinds.lock().unwrap().clone();
+    calls
+        .into_iter()
+        .zip(kinds)
+        .filter_map(|((token, _), k)| match k {
+            PushKind::MacUnreachable { device_id } => {
+                Some((token, format!("unreachable:{}", device_id.as_str())))
+            }
+            PushKind::MacReachable { device_id } => {
+                Some((token, format!("reachable:{}", device_id.as_str())))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Contract §3: one `mac.unreachable` per outage to each opted-in device of
+/// the same account once its threshold passes, `mac.reachable` when the Mac
+/// is seen again.
+#[tokio::test]
+async fn mac_unreachable_alerts_once_per_outage() {
+    let auth = StaticTokenAuth::new(vec![
+        StaticTokenEntry {
+            account: "me".into(),
+            token_sha256: hash_token(TOKEN),
+        },
+        StaticTokenEntry {
+            account: "them".into(),
+            token_sha256: hash_token(OTHER_TOKEN),
+        },
+    ])
+    .unwrap();
+    let app = app_with(Arc::new(auth), Settings::default()).await;
+    let mac = register(&app, TOKEN, "Mac", json!({})).await;
+    let phone = register(
+        &app,
+        TOKEN,
+        "iPhone",
+        json!({"platform": "ios", "apns": {"token": APNS_B, "env": "sandbox"}}),
+    )
+    .await;
+    let ipad = register(
+        &app,
+        TOKEN,
+        "iPad",
+        json!({"platform": "ios", "apns": {"token": APNS_C, "env": "production"}}),
+    )
+    .await;
+    // Not opted in: never alerted.
+    register(
+        &app,
+        TOKEN,
+        "Quiet",
+        json!({"platform": "ios", "apns": {"token": "d".repeat(64), "env": "sandbox"}}),
+    )
+    .await;
+    // Another account's opted-in phone: never alerted about our Mac.
+    let other = register(
+        &app,
+        OTHER_TOKEN,
+        "Theirs",
+        json!({"platform": "ios", "apns": {"token": "e".repeat(64), "env": "sandbox"}}),
+    )
+    .await;
+    for (d, m) in [(&phone, 10), (&ipad, 30), (&other, 1)] {
+        let (s, v) = call(
+            &app,
+            d.req(
+                "PUT",
+                "/v1/device/alerts",
+                Some(json!({"mac_unreachable_minutes": m})),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    // Any signed request marks the Mac as seen.
+    let t0 = now();
+    let (s, _) = call(&app, mac.req("GET", "/v1/device/peers", None)).await;
+    assert_eq!(s, StatusCode::OK);
+    let seen = app.store.last_seen(&mac.id).await.unwrap().unwrap();
+    assert!((seen - t0).abs() <= 2, "last_seen {seen} vs {t0}");
+    // Phones are not tracked.
+    assert_eq!(app.store.last_seen(&phone.id).await.unwrap(), None);
+
+    let tick = |t: i64| {
+        let state = app.state.clone();
+        async move { mac_unreachable_tick(&state, t).await.unwrap() }
+    };
+    // Below every threshold: nothing.
+    assert_eq!(tick(seen + 9 * 60).await, TickReport::default());
+    // 10 min: the iPhone only, once.
+    assert_eq!(tick(seen + 10 * 60).await.unreachable_sent, 1);
+    assert_eq!(tick(seen + 11 * 60).await, TickReport::default());
+    // 30 min: the iPad too; the iPhone is not re-alerted.
+    assert_eq!(tick(seen + 31 * 60).await.unreachable_sent, 1);
+    assert_eq!(tick(seen + 40 * 60).await, TickReport::default());
+    let want_unreachable = format!("unreachable:{}", mac.id);
+    assert_eq!(
+        mac_kinds(&app),
+        vec![
+            (APNS_B.to_string(), want_unreachable.clone()),
+            (APNS_C.to_string(), want_unreachable.clone()),
+        ]
+    );
+
+    // The Mac comes back: both get a silent mac.reachable, once.
+    app.store
+        .touch_last_seen(&mac.id, seen + 41 * 60)
+        .await
+        .unwrap();
+    assert_eq!(tick(seen + 42 * 60).await.reachable_sent, 2);
+    assert_eq!(tick(seen + 43 * 60).await, TickReport::default());
+    let want_reachable = format!("reachable:{}", mac.id);
+    let mut back = mac_kinds(&app)[2..].to_vec();
+    back.sort();
+    assert_eq!(
+        back,
+        [
+            (APNS_B.to_string(), want_reachable.clone()),
+            (APNS_C.to_string(), want_reachable),
+        ]
+    );
+
+    // A new outage alerts again.
+    assert_eq!(tick(seen + 51 * 60).await.unreachable_sent, 1);
+    assert_eq!(mac_kinds(&app).len(), 5);
+
+    // Opting out stops further alerts.
+    call(
+        &app,
+        ipad.req(
+            "PUT",
+            "/v1/device/alerts",
+            Some(json!({"mac_unreachable_minutes": 0})),
+        ),
+    )
+    .await;
+    assert_eq!(tick(seen + 200 * 60).await, TickReport::default());
+    assert_eq!(mac_kinds(&app).len(), 5);
+}
+
+/// An open relay stream keeps the Mac "seen"; closing it starts the clock.
+#[tokio::test]
+async fn mac_relay_stream_counts_as_seen() {
+    let app = app().await;
+    let mac = register(&app, TOKEN, "Mac", json!({})).await;
+    let phone = register(
+        &app,
+        TOKEN,
+        "iPhone",
+        json!({"platform": "ios", "apns": {"token": APNS_B, "env": "sandbox"}}),
+    )
+    .await;
+    call(
+        &app,
+        phone.req(
+            "PUT",
+            "/v1/device/alerts",
+            Some(json!({"mac_unreachable_minutes": 10})),
+        ),
+    )
+    .await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(mac.req("GET", "/v1/relay/stream", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(app.state.presence.is_streaming(&mac.id));
+    let far = now() + 3600;
+    assert_eq!(
+        mac_unreachable_tick(&app.state, far).await.unwrap(),
+        TickReport::default(),
+        "streaming Mac is reachable"
+    );
+    // The tick persisted "seen at `far`" for the streaming Mac.
+    assert_eq!(app.store.last_seen(&mac.id).await.unwrap(), Some(far));
+    // Close the stream: from then on the threshold applies.
+    drop(resp);
+    assert!(!app.state.presence.is_streaming(&mac.id));
+    assert_eq!(
+        mac_unreachable_tick(&app.state, far + 10 * 60)
+            .await
+            .unwrap()
+            .unreachable_sent,
+        1
+    );
 }

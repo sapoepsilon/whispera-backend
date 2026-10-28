@@ -32,6 +32,9 @@ fn default_skew() -> i64 {
 fn default_max_devices() -> i64 {
     50
 }
+fn default_mac_tick() -> u64 {
+    crate::presence::DEFAULT_TICK_SECS
+}
 fn default_max_body() -> usize {
     256 * 1024
 }
@@ -134,6 +137,9 @@ pub struct Config {
     pub max_devices_per_account: i64,
     #[serde(default = "default_max_body")]
     pub max_body_bytes: usize,
+    /// Seconds between "Mac unreachable" watcher passes (0 disables).
+    #[serde(default = "default_mac_tick")]
+    pub mac_unreachable_tick_secs: u64,
     #[serde(default)]
     pub auth: Option<AuthConfig>,
     #[serde(default)]
@@ -205,6 +211,11 @@ impl Config {
         }
         if let Some(v) = get("WHISPERA_RATE_LIMIT_BURST") {
             self.rate_limit.burst = v.parse().map_err(|_| bad("WHISPERA_RATE_LIMIT_BURST"))?;
+        }
+        if let Some(v) = get("WHISPERA_MAC_UNREACHABLE_TICK_SECS") {
+            self.mac_unreachable_tick_secs = v
+                .parse()
+                .map_err(|_| bad("WHISPERA_MAC_UNREACHABLE_TICK_SECS"))?;
         }
         if let Some(v) = get("APNS_SANDBOX_URL") {
             self.apns_endpoints.sandbox_url = Some(v);
@@ -341,6 +352,25 @@ mod tests {
         .unwrap();
         assert_eq!(c.listen.port(), 9000);
         assert!(matches!(c.auth, Some(AuthConfig::Static { .. })));
+        assert_eq!(c.mac_unreachable_tick_secs, 60);
+    }
+
+    #[test]
+    fn mac_unreachable_tick_from_env() {
+        let h = whispera_auth::hash_token("t");
+        let spec = format!("me:{h}");
+        let c = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &spec),
+            ("WHISPERA_MAC_UNREACHABLE_TICK_SECS", "5"),
+        ]))
+        .unwrap();
+        assert_eq!(c.mac_unreachable_tick_secs, 5);
+        let e = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &spec),
+            ("WHISPERA_MAC_UNREACHABLE_TICK_SECS", "soon"),
+        ]))
+        .unwrap_err();
+        assert!(e.to_string().contains("WHISPERA_MAC_UNREACHABLE_TICK_SECS"));
     }
 
     #[test]

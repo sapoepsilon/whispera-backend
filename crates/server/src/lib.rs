@@ -11,13 +11,21 @@
 //! | DELETE | `/v1/devices/{id}` | account bearer |
 //! | GET | `/v1/device/peers` | WL1 device |
 //! | PUT | `/v1/device/apns` | WL1 device |
+//! | GET, PUT | `/v1/device/alerts` | WL1 device |
 //! | POST | `/v1/relay/send` | WL1 device |
 //! | GET | `/v1/relay/messages` | WL1 device (long-poll with `wait`) |
 //! | POST | `/v1/relay/ack` | WL1 device |
 //! | GET | `/v1/relay/stream` | WL1 device (SSE) |
-//! | POST | `/v1/notify` | WL1 device |
+//! | POST | `/v1/notify` | WL1 device (kinds below) |
+//!
+//! `/v1/notify` kinds: absent (legacy generic alert), `approval`,
+//! `approval.resolved`, `agent.event` (sealed required) and
+//! `agent.event.resolved`; all but the legacy one are macos-only. The relay
+//! itself sends `mac.unreachable` / `mac.reachable` to devices that opted in
+//! via `/v1/device/alerts` (see [`presence`]).
 
 pub mod config;
+pub mod presence;
 pub mod ratelimit;
 
 use std::collections::VecDeque;
@@ -41,15 +49,16 @@ use whispera_auth::{bearer_from_header, AccountAuth, AuthError};
 use whispera_proto::keys::PublicKey;
 use whispera_proto::sign::{self, SignedHeaders};
 use whispera_proto::wire::{
-    apns_token_suffix, push_status, ApnsEnv, DeviceList, Health, NotifyKind, NotifyRequest,
-    NotifyResponse, PublicDevice, RegisterDeviceRequest, RelayAckRequest, RelayAckResponse,
-    RelayFetchResponse, RelaySendRequest, UpdateApnsRequest,
+    apns_token_suffix, push_status, ApnsEnv, DeviceAlerts, DeviceList, Health, NotifyKind,
+    NotifyRequest, NotifyResponse, PublicDevice, RegisterDeviceRequest, RelayAckRequest,
+    RelayAckResponse, RelayFetchResponse, RelaySendRequest, UpdateApnsRequest,
 };
 use whispera_proto::{ErrorCode, ErrorEnvelope};
 use whispera_relay::{DeviceAuth, Relay, RelayError, RelayLimits};
 use whispera_store::{Account, Device, Store};
 
 pub use config::Config;
+pub use presence::{mac_unreachable_tick, spawn_mac_watcher, Presence, TickReport};
 
 /// Wire protocol version reported by `/v1/health`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -215,6 +224,10 @@ pub struct AppState {
     pub trust_proxy_headers: bool,
     pub max_devices_per_account: i64,
     pub max_body_bytes: usize,
+    /// Open relay streams and throttled "last seen" writes (Mac unreachable alerts).
+    pub presence: Arc<Presence>,
+    /// Period of the "Mac unreachable" watcher (zero disables it).
+    pub mac_unreachable_tick: Duration,
 }
 
 /// Default `/v1/notify` quota per sender device: 30/min, burst 10.
@@ -234,6 +247,8 @@ pub struct Settings {
     pub trust_proxy_headers: bool,
     pub max_devices_per_account: i64,
     pub max_body_bytes: usize,
+    /// Seconds between "Mac unreachable" watcher passes (0 disables).
+    pub mac_unreachable_tick_secs: u64,
 }
 
 impl Default for Settings {
@@ -248,6 +263,7 @@ impl Default for Settings {
             trust_proxy_headers: false,
             max_devices_per_account: 50,
             max_body_bytes: 256 * 1024,
+            mac_unreachable_tick_secs: presence::DEFAULT_TICK_SECS,
         }
     }
 }
@@ -264,6 +280,7 @@ impl Settings {
             trust_proxy_headers: c.trust_proxy_headers,
             max_devices_per_account: c.max_devices_per_account,
             max_body_bytes: c.max_body_bytes,
+            mac_unreachable_tick_secs: c.mac_unreachable_tick_secs,
         }
     }
 }
@@ -289,6 +306,8 @@ impl AppState {
             trust_proxy_headers: s.trust_proxy_headers,
             max_devices_per_account: s.max_devices_per_account,
             max_body_bytes: s.max_body_bytes,
+            presence: Arc::new(Presence::default()),
+            mac_unreachable_tick: Duration::from_secs(s.mac_unreachable_tick_secs),
         }
     }
 }
@@ -301,6 +320,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices/{id}", delete(revoke_device))
         .route("/v1/device/peers", get(peers))
         .route("/v1/device/apns", put(update_apns))
+        .route("/v1/device/alerts", get(get_alerts).put(update_alerts))
         .route("/v1/relay/send", post(relay_send))
         .route("/v1/relay/messages", get(relay_fetch))
         .route("/v1/relay/ack", post(relay_ack))
@@ -316,8 +336,10 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Periodically drop expired relay messages.
+/// Periodically drop expired relay messages, and start the "Mac unreachable"
+/// watcher ([`spawn_mac_watcher`]) unless its period is zero.
 pub fn spawn_maintenance(state: AppState) -> tokio::task::JoinHandle<()> {
+    spawn_mac_watcher(state.clone(), state.mac_unreachable_tick);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
@@ -384,11 +406,13 @@ async fn signed(
         nonce,
         signature,
     };
-    state
+    let dev = state
         .device_auth
         .verify(&h, method.as_str(), target, body, now())
         .await
-        .map_err(ApiError::code)
+        .map_err(ApiError::code)?;
+    presence::seen(state, &dev, now()).await;
+    Ok(dev)
 }
 
 fn json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
@@ -420,7 +444,7 @@ async fn health(State(state): State<AppState>) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn parse_env(s: Option<&str>) -> Option<ApnsEnv> {
+pub(crate) fn parse_env(s: Option<&str>) -> Option<ApnsEnv> {
     match s? {
         "sandbox" => Some(ApnsEnv::Sandbox),
         "production" => Some(ApnsEnv::Production),
@@ -584,6 +608,47 @@ async fn update_apns(
     Ok(Json(public_device(&updated)))
 }
 
+/// The calling device's relay-side alert preferences.
+async fn get_alerts(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<DeviceAlerts>> {
+    let dev = signed(&state, &method, &uri, &headers, &body).await?;
+    let minutes = state
+        .store
+        .mac_unreachable_minutes(&dev.id)
+        .await?
+        .ok_or_else(|| ApiError::code(ErrorCode::AuthRevoked))?;
+    Ok(Json(DeviceAlerts {
+        mac_unreachable_minutes: u32::try_from(minutes).unwrap_or(0),
+    }))
+}
+
+/// Set the calling device's alert preferences; returns the stored value.
+async fn update_alerts(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<DeviceAlerts>> {
+    let dev = signed(&state, &method, &uri, &headers, &body).await?;
+    let req: DeviceAlerts = json_body(&body)?;
+    req.validate().map_err(ApiError::bad)?;
+    if !state
+        .store
+        .set_mac_unreachable_minutes(&dev.id, i64::from(req.mac_unreachable_minutes))
+        .await?
+    {
+        return Err(ApiError::code(ErrorCode::AuthRevoked));
+    }
+    tracing::info!(device = %dev.id, minutes = req.mac_unreachable_minutes, "alert preferences updated");
+    Ok(Json(req))
+}
+
 async fn relay_send(
     State(state): State<AppState>,
     method: Method,
@@ -662,6 +727,7 @@ struct StreamQuery {
 struct StreamState {
     state: AppState,
     device: Device,
+    _presence: Option<presence::StreamPresence>,
     rx: tokio::sync::watch::Receiver<u64>,
     cursor: i64,
     buf: VecDeque<whispera_proto::wire::RelayMessage>,
@@ -681,9 +747,11 @@ async fn relay_stream(
     let last_event = header(&headers, "last-event-id").and_then(|v| v.trim().parse::<i64>().ok());
     let cursor = q.after.or(last_event).unwrap_or(0);
     let rx = state.relay.subscribe(&dev.id);
+    let presence = presence::StreamPresence::open(&state, &dev).await;
     let init = StreamState {
         state,
         device: dev,
+        _presence: presence,
         rx,
         cursor,
         buf: VecDeque::new(),

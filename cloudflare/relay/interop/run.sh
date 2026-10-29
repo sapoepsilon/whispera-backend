@@ -3,6 +3,7 @@
 # shipping WhisperaLink Swift client (RelayClient / WL1 SignedHeaders / SealedEnvelope).
 #
 #   WHISPERA_COMPONENTS_PATH=/path/to/whispera-components bash interop/run.sh
+#   EDGE_CLIENT=1 WHISPERA_COMPONENTS_PATH=/path/to/whispera-components(feat/cloudflare-relay) bash interop/run.sh
 #
 # Everything is local and throwaway: a fresh SQLite db, a fresh KV/DO state dir, two static test
 # account tokens and a random admin HMAC generated for this run only (never a real secret).
@@ -66,6 +67,11 @@ echo "origin /v1/health: $(curl -sf "http://127.0.0.1:$ORIGIN_PORT/v1/health")"
 
 echo "== swift interop client"
 (cd "$HERE/swift" && swift run -q RelayInterop "http://127.0.0.1:$ORIGIN_PORT" "http://127.0.0.1:$EDGE_PORT" "$TOKEN_A" "$TOKEN_B")
+
+if [ "${EDGE_CLIENT:-0}" = 1 ]; then
+  echo "== swift edge-aware client (relay_url, RelayMailbox WebSocket, dual drain, fallback)"
+  (cd "$HERE/swift-edge" && swift run -q EdgeClientInterop "http://127.0.0.1:$ORIGIN_PORT" "http://127.0.0.1:$EDGE_PORT" "$TOKEN_A")
+fi
 
 echo "== presence hook: Mac last_seen_at recorded on the origin by the edge"
 sqlite3 "$WORK/origin.db" "SELECT id, platform, last_seen_at FROM devices WHERE platform = 'macos';"

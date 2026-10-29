@@ -118,8 +118,16 @@ async fn run() -> Result<(), String> {
         push = pusher.is_some(),
         "starting whispera-server"
     );
+    let edge = &cfg.relay_edge_settings;
+    tracing::info!(
+        relay_url = edge.public_url.as_deref().unwrap_or("-"),
+        internal_routes = edge.secret.is_some(),
+        device_webhook = edge.webhook_enabled(),
+        "edge relay"
+    );
     let state = AppState::new(store, auth, pusher, Settings::from_config(&cfg));
     spawn_maintenance(state.clone());
+    whispera_server::relay_edge::spawn_full_sync(state.clone());
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await

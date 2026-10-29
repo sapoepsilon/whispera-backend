@@ -10,6 +10,11 @@ use whispera_auth::static_token::parse_spec;
 use whispera_auth::{AuthConfig, OidcConfig};
 use whispera_relay::RelayLimits;
 
+use crate::relay_edge::{AdminSecret, EdgeSettings};
+
+/// Minimum admin HMAC secret length in bytes (e.g. `openssl rand -hex 32`).
+pub const MIN_ADMIN_SECRET_BYTES: usize = 32;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read config file {path}: {err}")]
@@ -120,6 +125,18 @@ impl ApnsEndpoints {
     }
 }
 
+/// `[relay_edge]`: the Cloudflare edge relay (all optional, off by default).
+/// The admin HMAC secret is never read from TOML: set `RELAY_ADMIN_HMAC` or
+/// `RELAY_ADMIN_HMAC_FILE` (a path whose trimmed contents are the secret).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RelayEdgeConfig {
+    /// Advertised as `relay_url` in `/v1/health` (`WHISPERA_RELAY_EDGE_PUBLIC_URL`).
+    pub public_url: Option<String>,
+    /// Worker base URL for the device webhook (`WHISPERA_RELAY_EDGE_ADMIN_URL`).
+    pub admin_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -151,6 +168,11 @@ pub struct Config {
     /// Filled from `[apns]` and the environment by [`Config::load`].
     #[serde(skip)]
     pub apns_endpoints: ApnsEndpoints,
+    #[serde(default)]
+    pub relay_edge: RelayEdgeConfig,
+    /// Filled from `[relay_edge]` and the environment by [`Config::load`].
+    #[serde(skip)]
+    pub relay_edge_settings: EdgeSettings,
 }
 
 fn list(v: &str) -> Vec<String> {
@@ -190,6 +212,8 @@ impl Config {
                 production_url: a.production_url.clone(),
             };
         }
+        cfg.relay_edge_settings.public_url = cfg.relay_edge.public_url.clone();
+        cfg.relay_edge_settings.admin_url = cfg.relay_edge.admin_url.clone();
         Ok(cfg)
     }
 
@@ -223,6 +247,29 @@ impl Config {
         if let Some(v) = get("APNS_PRODUCTION_URL") {
             self.apns_endpoints.production_url = Some(v);
         }
+        let edge = &mut self.relay_edge_settings;
+        if let Some(v) = get("WHISPERA_RELAY_EDGE_PUBLIC_URL") {
+            edge.public_url = Some(v);
+        }
+        if let Some(v) = get("WHISPERA_RELAY_EDGE_ADMIN_URL") {
+            edge.admin_url = Some(v);
+        }
+        edge.public_url = edge.public_url.take().map(trim_url);
+        edge.admin_url = edge.admin_url.take().map(trim_url);
+        edge.secret = match (get("RELAY_ADMIN_HMAC"), get("RELAY_ADMIN_HMAC_FILE")) {
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "set only one of RELAY_ADMIN_HMAC and RELAY_ADMIN_HMAC_FILE".into(),
+                ))
+            }
+            (Some(v), None) => Some(AdminSecret::new(v.trim().as_bytes())),
+            (None, Some(path)) => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|err| ConfigError::Read { path, err })?;
+                Some(AdminSecret::new(text.trim().as_bytes()))
+            }
+            (None, None) => None,
+        };
         let tokens = get("WHISPERA_STATIC_TOKENS");
         let issuer = get("WHISPERA_OIDC_ISSUER");
         match (tokens, issuer) {
@@ -298,12 +345,41 @@ impl Config {
                 }
             }
         }
+        let edge = &self.relay_edge_settings;
+        for (name, url) in [
+            ("public_url", &edge.public_url),
+            ("admin_url", &edge.admin_url),
+        ] {
+            if let Some(u) = url {
+                if !(u.starts_with("http://") || u.starts_with("https://")) || u.contains('@') {
+                    return Err(ConfigError::Invalid(format!(
+                        "relay_edge {name} must be an http:// or https:// URL"
+                    )));
+                }
+            }
+        }
+        if let Some(s) = &edge.secret {
+            if s.len() < MIN_ADMIN_SECRET_BYTES {
+                return Err(ConfigError::Invalid(format!(
+                    "RELAY_ADMIN_HMAC must be at least {MIN_ADMIN_SECRET_BYTES} bytes"
+                )));
+            }
+        }
+        if edge.admin_url.is_some() && edge.secret.is_none() {
+            return Err(ConfigError::Invalid(
+                "relay_edge admin_url requires RELAY_ADMIN_HMAC or RELAY_ADMIN_HMAC_FILE".into(),
+            ));
+        }
         let l = self.relay.limits();
         if l.max_ciphertext_bytes == 0 || l.default_ttl_s == 0 || l.fetch_limit < 1 {
             return Err(ConfigError::Invalid("relay limits must be positive".into()));
         }
         Ok(())
     }
+}
+
+fn trim_url(u: String) -> String {
+    u.trim().trim_end_matches('/').to_string()
 }
 
 /// True when the URL's host is `localhost`, `127.0.0.1` or `[::1]`.
@@ -424,6 +500,96 @@ mod tests {
         assert!(c.apns.is_some());
         assert!(!c.apns_endpoints.is_custom());
         assert!(Config::from_toml("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn relay_edge_off_by_default() {
+        let h = whispera_auth::hash_token("t");
+        let c = Config::load(env(&[("WHISPERA_STATIC_TOKENS", &format!("me:{h}"))])).unwrap();
+        assert_eq!(c.relay_edge_settings, EdgeSettings::default());
+    }
+
+    #[test]
+    fn relay_edge_from_toml_and_env() {
+        let h = whispera_auth::hash_token("t");
+        let tokens = format!("me:{h}");
+        let secret = "s".repeat(MIN_ADMIN_SECRET_BYTES);
+        let mut c = Config::from_toml(
+            r#"
+            [auth]
+            mode = "static"
+            tokens = []
+            [relay_edge]
+            public_url = "https://relay.example.com/"
+            "#,
+        )
+        .unwrap();
+        c.apply_env(&env(&[])).unwrap();
+        c.validate().unwrap();
+        assert_eq!(
+            c.relay_edge_settings.public_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert!(c.relay_edge_settings.secret.is_none());
+
+        let c = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &tokens),
+            (
+                "WHISPERA_RELAY_EDGE_PUBLIC_URL",
+                "https://relay.example.com",
+            ),
+            (
+                "WHISPERA_RELAY_EDGE_ADMIN_URL",
+                "https://relay.example.com/",
+            ),
+            ("RELAY_ADMIN_HMAC", &secret),
+        ]))
+        .unwrap();
+        let e = &c.relay_edge_settings;
+        assert_eq!(e.admin_url.as_deref(), Some("https://relay.example.com"));
+        assert!(e.webhook_enabled());
+        assert!(
+            !format!("{c:?}").contains(&secret),
+            "Debug must redact the secret"
+        );
+
+        let err = |pairs: &[(&str, &str)]| {
+            let mut all = vec![("WHISPERA_STATIC_TOKENS", tokens.as_str())];
+            all.extend_from_slice(pairs);
+            let e = Config::load(env(&all)).unwrap_err().to_string();
+            assert!(!e.contains(&secret), "{e}");
+            e
+        };
+        assert!(
+            err(&[("WHISPERA_RELAY_EDGE_ADMIN_URL", "https://r.example")]).contains("requires")
+        );
+        assert!(err(&[("RELAY_ADMIN_HMAC", "short")]).contains("at least"));
+        assert!(err(&[("WHISPERA_RELAY_EDGE_PUBLIC_URL", "ftp://x")]).contains("public_url"));
+        assert!(err(&[
+            ("RELAY_ADMIN_HMAC", &secret),
+            ("RELAY_ADMIN_HMAC_FILE", "/x")
+        ])
+        .contains("only one"));
+
+        let dir = tempfile_dir("edge");
+        let path = dir.join("hmac");
+        std::fs::write(&path, format!("{secret}\n")).unwrap();
+        let c = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &tokens),
+            ("RELAY_ADMIN_HMAC_FILE", path.to_str().unwrap()),
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.relay_edge_settings.secret,
+            Some(AdminSecret::new(secret.as_bytes()))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn tempfile_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("whispera-cfg-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]

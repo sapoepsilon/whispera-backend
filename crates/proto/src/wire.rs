@@ -330,12 +330,37 @@ pub struct Health {
     pub server_time: i64,
     /// `"configured" | "unconfigured"` or similar status string.
     pub apns: String,
+    /// Edge relay base URL (e.g. `https://relay.example.com`) when the server
+    /// advertises one; absent means "use this server for relay calls".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn health_relay_url_is_optional() {
+        let mut h = Health {
+            ok: true,
+            service: "s".into(),
+            version: "1".into(),
+            protocol: 1,
+            server_time: 5,
+            apns: "unconfigured".into(),
+            relay_url: None,
+        };
+        let v = serde_json::to_value(&h).unwrap();
+        assert!(v.get("relay_url").is_none());
+        let back: Health = serde_json::from_value(v).unwrap();
+        assert_eq!(back, h);
+        h.relay_url = Some("https://relay.example.com".into());
+        let v = serde_json::to_value(&h).unwrap();
+        assert_eq!(v["relay_url"], "https://relay.example.com");
+        assert_eq!(serde_json::from_value::<Health>(v).unwrap(), h);
+    }
 
     #[test]
     fn notify_request_validation() {

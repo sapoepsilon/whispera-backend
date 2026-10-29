@@ -288,6 +288,20 @@ impl Store {
             .collect()
     }
 
+    /// One page of all devices (revoked ones included) ordered by id, with
+    /// ids greater than `after` (`None` = from the start).
+    pub async fn devices_page(&self, after: Option<&str>, limit: i64) -> Result<Vec<Device>> {
+        let q = format!("SELECT {DEVICE_COLS} FROM devices WHERE id > $1 ORDER BY id LIMIT $2");
+        sqlx::query(&q)
+            .bind(after.unwrap_or(""))
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(device_from_row)
+            .collect()
+    }
+
     pub async fn count_active_devices(&self, account_id: &str) -> Result<i64> {
         let r = sqlx::query(
             "SELECT COUNT(*) AS n FROM devices WHERE account_id = $1 AND revoked_at IS NULL",

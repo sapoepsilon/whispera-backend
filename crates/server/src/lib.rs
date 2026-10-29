@@ -17,6 +17,12 @@
 //! | POST | `/v1/relay/ack` | WL1 device |
 //! | GET | `/v1/relay/stream` | WL1 device (SSE) |
 //! | POST | `/v1/notify` | WL1 device (kinds below) |
+//! | GET | `/internal/v1/devices/{id}` | WLADM1 admin HMAC (edge relay only) |
+//! | POST | `/internal/v1/relay/presence` | WLADM1 admin HMAC (edge relay only) |
+//! | POST | `/internal/v1/relay/wake` | WLADM1 admin HMAC (edge relay only) |
+//!
+//! The `/internal/v1/*` routes exist only when the edge-relay admin secret is
+//! configured (see [`relay_edge`]).
 //!
 //! `/v1/notify` kinds: absent (legacy generic alert), `approval`,
 //! `approval.resolved`, `agent.event` (sealed required) and
@@ -27,6 +33,7 @@
 pub mod config;
 pub mod presence;
 pub mod ratelimit;
+pub mod relay_edge;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -228,6 +235,8 @@ pub struct AppState {
     pub presence: Arc<Presence>,
     /// Period of the "Mac unreachable" watcher (zero disables it).
     pub mac_unreachable_tick: Duration,
+    /// Cloudflare edge relay integration (all parts optional).
+    pub edge: Arc<relay_edge::Edge>,
 }
 
 /// Default `/v1/notify` quota per sender device: 30/min, burst 10.
@@ -249,6 +258,8 @@ pub struct Settings {
     pub max_body_bytes: usize,
     /// Seconds between "Mac unreachable" watcher passes (0 disables).
     pub mac_unreachable_tick_secs: u64,
+    /// Edge relay settings; default = off.
+    pub edge: relay_edge::EdgeSettings,
 }
 
 impl Default for Settings {
@@ -264,6 +275,7 @@ impl Default for Settings {
             max_devices_per_account: 50,
             max_body_bytes: 256 * 1024,
             mac_unreachable_tick_secs: presence::DEFAULT_TICK_SECS,
+            edge: relay_edge::EdgeSettings::default(),
         }
     }
 }
@@ -281,6 +293,7 @@ impl Settings {
             max_devices_per_account: c.max_devices_per_account,
             max_body_bytes: c.max_body_bytes,
             mac_unreachable_tick_secs: c.mac_unreachable_tick_secs,
+            edge: c.relay_edge_settings.clone(),
         }
     }
 }
@@ -308,14 +321,18 @@ impl AppState {
             max_body_bytes: s.max_body_bytes,
             presence: Arc::new(Presence::default()),
             mac_unreachable_tick: Duration::from_secs(s.mac_unreachable_tick_secs),
+            edge: Arc::new(relay_edge::Edge::new(s.edge)),
         }
     }
 }
 
 pub fn router(state: AppState) -> Router {
     let limit = state.max_body_bytes;
-    Router::new()
-        .route("/v1/health", get(health))
+    let mut app = Router::new();
+    if state.edge.settings.secret.is_some() {
+        app = app.merge(relay_edge::internal_routes());
+    }
+    app.route("/v1/health", get(health))
         .route("/v1/devices", post(register_device).get(list_devices))
         .route("/v1/devices/{id}", delete(revoke_device))
         .route("/v1/device/peers", get(peers))
@@ -435,6 +452,7 @@ async fn health(State(state): State<AppState>) -> Response {
             "unconfigured"
         }
         .into(),
+        relay_url: state.edge.settings.public_url.clone(),
     };
     let status = if db_ok {
         StatusCode::OK
@@ -533,6 +551,7 @@ async fn register_device(
     };
     state.store.insert_device(&device).await?;
     tracing::info!(device = %device.id, platform = %device.platform, "device registered");
+    relay_edge::sync_device(&state, &device.id);
     Ok((StatusCode::CREATED, Json(public_device(&device))).into_response())
 }
 
@@ -563,6 +582,7 @@ async fn revoke_device(
     // End this device's open long-polls and streams.
     state.relay.wake(&id);
     tracing::info!(device = %id, "device revoked");
+    relay_edge::sync_device(&state, &id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -825,29 +845,38 @@ async fn notify(
         Some(d) if d.account_id == dev.account_id && !d.is_revoked() => d,
         _ => return Err(ApiError::code(ErrorCode::NotFound)),
     };
-    let reply = |s: &str| Ok(Json(NotifyResponse { push: s.into() }));
+    let push = deliver_push(&state, &target, &kind).await?;
+    Ok(Json(NotifyResponse { push: push.into() }))
+}
+
+/// Push `kind` to `target`'s APNs token; returns a [`push_status`] value.
+pub(crate) async fn deliver_push(
+    state: &AppState,
+    target: &Device,
+    kind: &PushKind,
+) -> ApiResult<&'static str> {
     let Some(pusher) = &state.pusher else {
-        return reply(push_status::UNCONFIGURED);
+        return Ok(push_status::UNCONFIGURED);
     };
     let (Some(token), Some(env)) = (
         target.apns_token.as_deref(),
         parse_env(target.apns_env.as_deref()),
     ) else {
-        return reply(push_status::NO_TOKEN);
+        return Ok(push_status::NO_TOKEN);
     };
-    match pusher.push(token, env, &kind).await {
+    Ok(match pusher.push(token, env, kind).await {
         PushOutcome::Sent => {
             tracing::info!(device = %target.id, kind = kind.label(), "push sent");
-            reply(push_status::SENT)
+            push_status::SENT
         }
         PushOutcome::Unregistered => {
             tracing::info!(device = %target.id, "APNs token unregistered; clearing it");
             state.store.clear_apns_token(&target.id, token).await?;
-            reply(push_status::NO_TOKEN)
+            push_status::NO_TOKEN
         }
         PushOutcome::Failed(reason) => {
             tracing::warn!(device = %target.id, %reason, "push failed");
-            reply(push_status::FAILED)
+            push_status::FAILED
         }
-    }
+    })
 }

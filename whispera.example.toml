@@ -51,3 +51,11 @@ max_wait_s = 30
 # Env: APNS_SANDBOX_URL / APNS_PRODUCTION_URL.
 # sandbox_url = "http://127.0.0.1:18082"
 # production_url = "http://127.0.0.1:18082/production"
+
+# Cloudflare edge relay (optional, off by default). Env:
+# WHISPERA_RELAY_EDGE_PUBLIC_URL / WHISPERA_RELAY_EDGE_ADMIN_URL. The admin HMAC
+# secret is env-only: RELAY_ADMIN_HMAC or RELAY_ADMIN_HMAC_FILE (>= 32 bytes).
+# The secret enables /internal/v1/*; admin_url requires the secret.
+# [relay_edge]
+# public_url = "https://relay.example.com"   # advertised as relay_url in /v1/health
+# admin_url = "https://relay.example.com"    # device webhook target

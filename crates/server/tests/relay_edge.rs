@@ -501,6 +501,7 @@ async fn full_sync_sends_all_devices_in_batches() {
                 apns_env: None,
                 created_at: now(),
                 revoked_at: (i % 10 == 0).then(now),
+                role: None,
             })
             .await
             .unwrap();

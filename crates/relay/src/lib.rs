@@ -128,6 +128,23 @@ impl Relay {
         ttl_s: Option<u32>,
         now: i64,
     ) -> Result<RelaySendResponse, RelayError> {
+        self.send_with(sender, to, ciphertext_b64, ttl_s, now, |_| true)
+            .await
+    }
+
+    /// [`Relay::send`] with an extra recipient policy: a same-account, active
+    /// recipient for which `accept` returns false is answered exactly like an
+    /// unknown one ([`RelayError::RecipientNotFound`]), after the same
+    /// validation, so the policy leaks nothing about the recipient.
+    pub async fn send_with(
+        &self,
+        sender: &Device,
+        to: &str,
+        ciphertext_b64: &str,
+        ttl_s: Option<u32>,
+        now: i64,
+        accept: impl Fn(&Device) -> bool + Send,
+    ) -> Result<RelaySendResponse, RelayError> {
         // Cheap size pre-check before decoding (base64 is 4/3 the size).
         if ciphertext_b64.len() > self.limits.max_ciphertext_bytes.div_ceil(3) * 4 + 4 {
             return Err(RelayError::TooLarge);
@@ -151,7 +168,7 @@ impl Relay {
         }
         // Unknown, revoked and other-account recipients look the same.
         let recipient = match self.store.get_device(to).await? {
-            Some(d) if d.account_id == sender.account_id && !d.is_revoked() => d,
+            Some(d) if d.account_id == sender.account_id && !d.is_revoked() && accept(&d) => d,
             _ => return Err(RelayError::RecipientNotFound),
         };
         let usage = self.store.mailbox_usage(&recipient.id, now).await?;
@@ -318,6 +335,7 @@ mod tests {
             apns_env: None,
             created_at: NOW,
             revoked_at: None,
+            role: None,
         };
         let a = mk(sign::new_device_id(), &ka);
         let b = mk(sign::new_device_id(), &SigningKey::generate());

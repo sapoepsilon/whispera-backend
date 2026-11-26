@@ -57,6 +57,35 @@ impl ApnsEnv {
     }
 }
 
+/// Special device role. Absent (`None`) = an ordinary device.
+///
+/// `"host"`: an always-on box (e.g. a homelab shell) that serves the Link API
+/// over the relay. Only accounts on the server's host-owner allowlist may
+/// register or use one, and it is never reachable from another account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceRole {
+    Host,
+}
+
+impl DeviceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceRole::Host => "host",
+        }
+    }
+}
+
+impl std::str::FromStr for DeviceRole {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s {
+            "host" => Ok(DeviceRole::Host),
+            _ => Err(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApnsRegistration {
     /// Hex device token.
@@ -78,6 +107,9 @@ pub struct RegisterDeviceRequest {
     pub kem_pubkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apns: Option<ApnsRegistration>,
+    /// `"host"` for a host device; omitted for an ordinary one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<DeviceRole>,
 }
 
 /// `PUT /v1/device/apns` body (WL1-signed): set or clear the calling device's
@@ -110,6 +142,9 @@ pub struct PublicDevice {
     pub apns_env: Option<ApnsEnv>,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
+    /// `"host"` for a host device; omitted for an ordinary one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<DeviceRole>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

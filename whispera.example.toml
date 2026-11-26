@@ -59,3 +59,11 @@ max_wait_s = 30
 # [relay_edge]
 # public_url = "https://relay.example.com"   # advertised as relay_url in /v1/health
 # admin_url = "https://relay.example.com"    # device webhook target
+
+# Host devices (role "host": an always-on box serving Link over the relay).
+# Only these accounts may register or use one; empty/absent = nobody.
+# Entries are "issuer|subject": "static|NAME" for a static-token account,
+# "<OIDC iss>|<OIDC sub>" otherwise (e.g. "https://clerk.example.com|user_2abc").
+# Env: WHISPERA_HOST_OWNERS (comma-separated; replaces this list).
+# [hosts]
+# owners = ["static|me"]

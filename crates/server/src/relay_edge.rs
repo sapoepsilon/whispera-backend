@@ -154,6 +154,12 @@ pub fn verify(
 // ---------------------------------------------------------------- wire
 
 /// A device as the Worker stores it.
+///
+/// `role` and `host_allowed` are present only for host devices. The Worker
+/// must treat a host whose `host_allowed` is not `true` as unusable: refuse
+/// its WL1 requests (`403 forbidden`) and answer sends to it like an unknown
+/// recipient. The origin recomputes `host_allowed` from the host-owner
+/// allowlist on every sync (and on the startup full sync after a restart).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub device_id: String,
@@ -161,17 +167,30 @@ pub struct DeviceRecord {
     pub platform: String,
     pub link_pub: String,
     pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_allowed: Option<bool>,
 }
 
-impl From<&Device> for DeviceRecord {
-    fn from(d: &Device) -> Self {
+impl DeviceRecord {
+    /// The record for `d`; `host_allowed` is only used (and sent) for hosts.
+    pub fn new(d: &Device, host_allowed: bool) -> Self {
         Self {
             device_id: d.id.clone(),
             account_id: d.account_id.clone(),
             platform: d.platform.clone(),
             link_pub: d.link_pub.clone(),
             revoked_at: d.revoked_at,
+            role: d.role.clone(),
+            host_allowed: d.is_host().then_some(host_allowed),
         }
+    }
+
+    /// The record for `d` with `host_allowed` computed from the allowlist.
+    pub async fn of(state: &AppState, d: &Device) -> Result<Self, whispera_store::StoreError> {
+        let allowed = state.host_owners.device_allowed(&state.store, d).await?;
+        Ok(Self::new(d, allowed))
     }
 }
 
@@ -242,7 +261,7 @@ async fn internal_device(
 ) -> ApiResult<Json<DeviceRecord>> {
     admin_verified(&state, &method, &uri, &headers, &body)?;
     match state.store.get_device(&id).await? {
-        Some(d) => Ok(Json(DeviceRecord::from(&d))),
+        Some(d) => Ok(Json(DeviceRecord::of(&state, &d).await?)),
         None => Err(ApiError::code(ErrorCode::NotFound)),
     }
 }
@@ -260,6 +279,9 @@ async fn internal_presence(
         Some(d) if !d.is_revoked() => d,
         _ => return Err(ApiError::code(ErrorCode::NotFound)),
     };
+    if !crate::host_allowed(&state, &dev).await? {
+        return Err(ApiError::code(ErrorCode::NotFound));
+    }
     // Never record a time in the future; touch_last_seen never moves backwards.
     presence::seen(&state, &dev, req.seen_at.min(now())).await;
     Ok(StatusCode::NO_CONTENT)
@@ -284,6 +306,9 @@ async fn internal_wake(
         }
         _ => return Err(ApiError::code(ErrorCode::NotFound)),
     };
+    if !crate::host_allowed(&state, &target).await? {
+        return Err(ApiError::code(ErrorCode::NotFound));
+    }
     if let Err(retry) = state.notify_limiter.check(req.from.clone()) {
         tracing::warn!(device = %req.from, retry, "wake quota exceeded");
         return Err(ApiError::new(
@@ -339,7 +364,14 @@ pub fn sync_device(state: &AppState, device_id: &str) {
                 return;
             }
         };
-        if let Err(e) = post_devices(&state.edge, &[DeviceRecord::from(&dev)]).await {
+        let rec = match DeviceRecord::of(&state, &dev).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(device = %id, error = %e, "edge device sync: host check failed");
+                return;
+            }
+        };
+        if let Err(e) = post_devices(&state.edge, &[rec]).await {
             tracing::warn!(device = %id, error = %e, "edge device sync failed");
         }
     });
@@ -353,6 +385,7 @@ pub async fn full_sync(state: &AppState) -> Result<usize, String> {
     }
     let mut after: Option<String> = None;
     let mut sent = 0;
+    let mut allowed_accounts: std::collections::HashMap<String, bool> = Default::default();
     loop {
         let page = state
             .store
@@ -362,7 +395,25 @@ pub async fn full_sync(state: &AppState) -> Result<usize, String> {
         if page.is_empty() {
             return Ok(sent);
         }
-        let records: Vec<DeviceRecord> = page.iter().map(DeviceRecord::from).collect();
+        let mut records = Vec::with_capacity(page.len());
+        for d in &page {
+            let allowed = match d.is_host() {
+                false => true,
+                true => match allowed_accounts.get(&d.account_id) {
+                    Some(a) => *a,
+                    None => {
+                        let a = state
+                            .host_owners
+                            .allows_account(&state.store, &d.account_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        allowed_accounts.insert(d.account_id.clone(), a);
+                        a
+                    }
+                },
+            };
+            records.push(DeviceRecord::new(d, allowed));
+        }
         post_devices(&state.edge, &records)
             .await
             .map_err(|e| format!("batch after {sent} devices: {e}"))?;

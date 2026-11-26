@@ -44,6 +44,7 @@ fn device(id: &str, account: &str) -> Device {
         apns_env: Some("sandbox".into()),
         created_at: 10,
         revoked_at: None,
+        role: None,
     }
 }
 
@@ -74,6 +75,32 @@ async fn accounts_upsert_is_stable_on(s: Store) {
     assert!(a.id.starts_with("acc_"));
     let c = s.upsert_account("iss", "other", 3).await.unwrap();
     assert_ne!(a.id, c.id);
+    assert_eq!(s.get_account(&a.id).await.unwrap(), Some(a));
+    assert_eq!(s.get_account("acc_missing").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn device_role_round_trips() {
+    let (_d, all) = stores().await;
+    for s in all {
+        device_role_round_trips_on(s).await;
+    }
+}
+
+async fn device_role_round_trips_on(s: Store) {
+    let acc = s.upsert_account("iss", "sub", 1).await.unwrap();
+    let host = Device {
+        role: Some(whispera_store::ROLE_HOST.into()),
+        ..device("dev_host", &acc.id)
+    };
+    s.insert_device(&host).await.unwrap();
+    s.insert_device(&device("dev_plain", &acc.id))
+        .await
+        .unwrap();
+    let got = s.get_device("dev_host").await.unwrap().unwrap();
+    assert_eq!(got, host);
+    assert!(got.is_host());
+    assert!(!s.get_device("dev_plain").await.unwrap().unwrap().is_host());
 }
 
 #[tokio::test]

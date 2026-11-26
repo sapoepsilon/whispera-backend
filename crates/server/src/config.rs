@@ -10,6 +10,7 @@ use whispera_auth::static_token::parse_spec;
 use whispera_auth::{AuthConfig, OidcConfig};
 use whispera_relay::RelayLimits;
 
+use crate::hosts::HostOwners;
 use crate::relay_edge::{AdminSecret, EdgeSettings};
 
 /// Minimum admin HMAC secret length in bytes (e.g. `openssl rand -hex 32`).
@@ -137,6 +138,16 @@ pub struct RelayEdgeConfig {
     pub admin_url: Option<String>,
 }
 
+/// `[hosts]`: who may own host devices (`role: "host"`). Empty = nobody.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HostsConfig {
+    /// Account identities as `issuer|subject` (`WHISPERA_HOST_OWNERS`,
+    /// comma-separated, replaces this list when set).
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -173,6 +184,11 @@ pub struct Config {
     /// Filled from `[relay_edge]` and the environment by [`Config::load`].
     #[serde(skip)]
     pub relay_edge_settings: EdgeSettings,
+    #[serde(default)]
+    pub hosts: HostsConfig,
+    /// Parsed from `[hosts]` and `WHISPERA_HOST_OWNERS` by [`Config::load`].
+    #[serde(skip)]
+    pub host_owners: HostOwners,
 }
 
 fn list(v: &str) -> Vec<String> {
@@ -214,6 +230,8 @@ impl Config {
         }
         cfg.relay_edge_settings.public_url = cfg.relay_edge.public_url.clone();
         cfg.relay_edge_settings.admin_url = cfg.relay_edge.admin_url.clone();
+        cfg.host_owners = HostOwners::parse(&cfg.hosts.owners)
+            .map_err(|e| ConfigError::Invalid(format!("hosts.owners: {e}")))?;
         Ok(cfg)
     }
 
@@ -270,6 +288,10 @@ impl Config {
             }
             (None, None) => None,
         };
+        if let Some(v) = get("WHISPERA_HOST_OWNERS") {
+            self.host_owners = HostOwners::from_spec(&v)
+                .map_err(|e| ConfigError::Invalid(format!("WHISPERA_HOST_OWNERS: {e}")))?;
+        }
         let tokens = get("WHISPERA_STATIC_TOKENS");
         let issuer = get("WHISPERA_OIDC_ISSUER");
         match (tokens, issuer) {
@@ -584,6 +606,39 @@ mod tests {
             Some(AdminSecret::new(secret.as_bytes()))
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn host_owners_default_closed_toml_and_env() {
+        let h = whispera_auth::hash_token("t");
+        let tokens = format!("me:{h}");
+        let c = Config::load(env(&[("WHISPERA_STATIC_TOKENS", &tokens)])).unwrap();
+        assert!(c.host_owners.is_empty());
+
+        let c = Config::from_toml(
+            r#"
+            [hosts]
+            owners = ["static|me", "https://x.clerk.accounts.dev|user_2abc"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.host_owners.len(), 2);
+        assert!(c.host_owners.contains("static", "me"));
+        assert!(Config::from_toml("[hosts]\nowners = [\"nobar\"]").is_err());
+
+        let c = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &tokens),
+            ("WHISPERA_HOST_OWNERS", "static|me, static|you"),
+        ]))
+        .unwrap();
+        assert!(c.host_owners.contains("static", "you"));
+        assert_eq!(c.host_owners.len(), 2);
+        let e = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &tokens),
+            ("WHISPERA_HOST_OWNERS", "me"),
+        ]))
+        .unwrap_err();
+        assert!(e.to_string().contains("WHISPERA_HOST_OWNERS"), "{e}");
     }
 
     fn tempfile_dir(tag: &str) -> PathBuf {

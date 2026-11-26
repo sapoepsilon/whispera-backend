@@ -21,6 +21,13 @@
 //! | POST | `/internal/v1/relay/presence` | WLADM1 admin HMAC (edge relay only) |
 //! | POST | `/internal/v1/relay/wake` | WLADM1 admin HMAC (edge relay only) |
 //!
+//! Host devices (`role: "host"`) are allowed only for accounts on the
+//! host-owner allowlist ([`hosts`]): registering one from any other account is
+//! `403 forbidden`; a host whose account is not (or no longer) listed cannot
+//! authenticate WL1 requests (`403`), is left out of `/v1/devices` and
+//! `/v1/device/peers`, and is answered like an unknown recipient by
+//! `/v1/relay/send` and `/v1/notify`.
+//!
 //! The `/internal/v1/*` routes exist only when the edge-relay admin secret is
 //! configured (see [`relay_edge`]).
 //!
@@ -31,6 +38,7 @@
 //! via `/v1/device/alerts` (see [`presence`]).
 
 pub mod config;
+pub mod hosts;
 pub mod presence;
 pub mod ratelimit;
 pub mod relay_edge;
@@ -56,15 +64,16 @@ use whispera_auth::{bearer_from_header, AccountAuth, AuthError};
 use whispera_proto::keys::PublicKey;
 use whispera_proto::sign::{self, SignedHeaders};
 use whispera_proto::wire::{
-    apns_token_suffix, push_status, ApnsEnv, DeviceAlerts, DeviceList, Health, NotifyKind,
-    NotifyRequest, NotifyResponse, PublicDevice, RegisterDeviceRequest, RelayAckRequest,
-    RelayAckResponse, RelayFetchResponse, RelaySendRequest, UpdateApnsRequest,
+    apns_token_suffix, push_status, ApnsEnv, DeviceAlerts, DeviceList, DeviceRole, Health,
+    NotifyKind, NotifyRequest, NotifyResponse, PublicDevice, RegisterDeviceRequest,
+    RelayAckRequest, RelayAckResponse, RelayFetchResponse, RelaySendRequest, UpdateApnsRequest,
 };
 use whispera_proto::{ErrorCode, ErrorEnvelope};
 use whispera_relay::{DeviceAuth, Relay, RelayError, RelayLimits};
-use whispera_store::{Account, Device, Store};
+use whispera_store::{Account, Device, Store, ROLE_HOST};
 
 pub use config::Config;
+pub use hosts::HostOwners;
 pub use presence::{mac_unreachable_tick, spawn_mac_watcher, Presence, TickReport};
 
 /// Wire protocol version reported by `/v1/health`.
@@ -237,6 +246,8 @@ pub struct AppState {
     pub mac_unreachable_tick: Duration,
     /// Cloudflare edge relay integration (all parts optional).
     pub edge: Arc<relay_edge::Edge>,
+    /// Accounts allowed to own host devices (empty = none).
+    pub host_owners: Arc<HostOwners>,
 }
 
 /// Default `/v1/notify` quota per sender device: 30/min, burst 10.
@@ -260,6 +271,8 @@ pub struct Settings {
     pub mac_unreachable_tick_secs: u64,
     /// Edge relay settings; default = off.
     pub edge: relay_edge::EdgeSettings,
+    /// Accounts allowed to own host devices; default = none.
+    pub host_owners: HostOwners,
 }
 
 impl Default for Settings {
@@ -276,6 +289,7 @@ impl Default for Settings {
             max_body_bytes: 256 * 1024,
             mac_unreachable_tick_secs: presence::DEFAULT_TICK_SECS,
             edge: relay_edge::EdgeSettings::default(),
+            host_owners: HostOwners::default(),
         }
     }
 }
@@ -294,6 +308,7 @@ impl Settings {
             max_body_bytes: c.max_body_bytes,
             mac_unreachable_tick_secs: c.mac_unreachable_tick_secs,
             edge: c.relay_edge_settings.clone(),
+            host_owners: c.host_owners.clone(),
         }
     }
 }
@@ -322,6 +337,7 @@ impl AppState {
             presence: Arc::new(Presence::default()),
             mac_unreachable_tick: Duration::from_secs(s.mac_unreachable_tick_secs),
             edge: Arc::new(relay_edge::Edge::new(s.edge)),
+            host_owners: Arc::new(s.host_owners),
         }
     }
 }
@@ -428,11 +444,27 @@ async fn signed(
         .verify(&h, method.as_str(), target, body, now())
         .await
         .map_err(ApiError::code)?;
+    if !host_allowed(state, &dev).await? {
+        tracing::warn!(device = %dev.id, "host device refused: account not on the host-owner allowlist");
+        return Err(host_refused());
+    }
     presence::seen(state, &dev, now()).await;
     Ok(dev)
 }
 
-fn json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+/// True unless `d` is a host device whose account is not an allowlisted host owner.
+pub(crate) async fn host_allowed(state: &AppState, d: &Device) -> ApiResult<bool> {
+    Ok(state.host_owners.device_allowed(&state.store, d).await?)
+}
+
+fn host_refused() -> ApiError {
+    ApiError::new(
+        ErrorCode::Forbidden,
+        "this host device's account is not allowed to own host devices",
+    )
+}
+
+pub(crate) fn json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(body).map_err(|e| ApiError::bad(format!("invalid JSON body: {e}")))
 }
 
@@ -488,6 +520,7 @@ fn public_device(d: &Device) -> PublicDevice {
         apns_env: parse_env(d.apns_env.as_deref()),
         created_at: d.created_at,
         revoked_at: d.revoked_at,
+        role: d.role.as_deref().and_then(|r| r.parse::<DeviceRole>().ok()),
     }
 }
 
@@ -530,6 +563,14 @@ async fn register_device(
             return Err(ApiError::bad("apns.token must be 64-200 hex characters"));
         }
     }
+    if req.role == Some(DeviceRole::Host) && !state.host_owners.contains(&acc.issuer, &acc.subject)
+    {
+        tracing::warn!(account = %acc.id, "host device registration refused: not a host owner");
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "this account is not allowed to register host devices",
+        ));
+    }
     if state.store.count_active_devices(&acc.id).await? >= state.max_devices_per_account {
         return Err(ApiError::new(
             ErrorCode::Forbidden,
@@ -548,6 +589,7 @@ async fn register_device(
         apns_env: req.apns.as_ref().map(|a| a.env.as_str().to_string()),
         created_at: now(),
         revoked_at: None,
+        role: req.role.map(|_| ROLE_HOST.to_string()),
     };
     state.store.insert_device(&device).await?;
     tracing::info!(device = %device.id, platform = %device.platform, "device registered");
@@ -556,7 +598,16 @@ async fn register_device(
 }
 
 async fn device_list(state: &AppState, account_id: &str) -> ApiResult<DeviceList> {
-    let devices = state.store.list_devices(account_id).await?;
+    let mut devices = state.store.list_devices(account_id).await?;
+    // Hosts of an account that may not own them are invisible.
+    if devices.iter().any(Device::is_host)
+        && !state
+            .host_owners
+            .allows_account(&state.store, account_id)
+            .await?
+    {
+        devices.retain(|d| !d.is_host());
+    }
     Ok(DeviceList {
         devices: devices.iter().map(public_device).collect(),
     })
@@ -678,9 +729,18 @@ async fn relay_send(
 ) -> ApiResult<Response> {
     let dev = signed(&state, &method, &uri, &headers, &body).await?;
     let req: RelaySendRequest = json_body(&body)?;
+    // The relay already requires a same-account recipient; a host recipient
+    // additionally needs that (shared) account to be an allowlisted host
+    // owner. Otherwise it is answered exactly like an unknown id.
+    let hosts_ok = state
+        .host_owners
+        .allows_account(&state.store, &dev.account_id)
+        .await?;
     let out = state
         .relay
-        .send(&dev, &req.to, &req.ciphertext, req.ttl_s, now())
+        .send_with(&dev, &req.to, &req.ciphertext, req.ttl_s, now(), |r| {
+            !r.is_host() || hosts_ok
+        })
         .await?;
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
@@ -845,6 +905,9 @@ async fn notify(
         Some(d) if d.account_id == dev.account_id && !d.is_revoked() => d,
         _ => return Err(ApiError::code(ErrorCode::NotFound)),
     };
+    if !host_allowed(&state, &target).await? {
+        return Err(ApiError::code(ErrorCode::NotFound));
+    }
     let push = deliver_push(&state, &target, &kind).await?;
     Ok(Json(NotifyResponse { push: push.into() }))
 }

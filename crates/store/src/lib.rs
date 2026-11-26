@@ -66,11 +66,21 @@ pub struct Device {
     pub apns_env: Option<String>,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
+    /// Special role (`"host"`), `None` for an ordinary device.
+    pub role: Option<String>,
 }
+
+/// [`Device::role`] value of a host device.
+pub const ROLE_HOST: &str = "host";
 
 impl Device {
     pub fn is_revoked(&self) -> bool {
         self.revoked_at.is_some()
+    }
+
+    /// True for a host device (role `"host"`).
+    pub fn is_host(&self) -> bool {
+        self.role.as_deref() == Some(ROLE_HOST)
     }
 }
 
@@ -124,7 +134,7 @@ static SQLITE_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations
 static POSTGRES_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
 const DEVICE_COLS: &str = "id, account_id, name, platform, link_pub, approve_pub, kem_pub, \
-                           apns_token, apns_env, created_at, revoked_at";
+                           apns_token, apns_env, created_at, revoked_at, role";
 
 fn device_from_row(r: &AnyRow) -> Result<Device> {
     Ok(Device {
@@ -139,6 +149,7 @@ fn device_from_row(r: &AnyRow) -> Result<Device> {
         apns_env: r.try_get("apns_env")?,
         created_at: r.try_get("created_at")?,
         revoked_at: r.try_get("revoked_at")?,
+        role: r.try_get("role")?,
     })
 }
 
@@ -239,13 +250,30 @@ impl Store {
         })
     }
 
+    /// The account with internal id `id`, if any.
+    pub async fn get_account(&self, id: &str) -> Result<Option<Account>> {
+        sqlx::query("SELECT id, issuer, subject, created_at FROM accounts WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|r| {
+                Ok(Account {
+                    id: r.try_get("id")?,
+                    issuer: r.try_get("issuer")?,
+                    subject: r.try_get("subject")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .transpose()
+    }
+
     // ---- devices ----
 
     pub async fn insert_device(&self, d: &Device) -> Result<()> {
         sqlx::query(
             "INSERT INTO devices (id, account_id, name, platform, link_pub, approve_pub, kem_pub, \
-             apns_token, apns_env, created_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+             apns_token, apns_env, created_at, revoked_at, role) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(&d.id)
         .bind(&d.account_id)
@@ -258,6 +286,7 @@ impl Store {
         .bind(&d.apns_env)
         .bind(d.created_at)
         .bind(d.revoked_at)
+        .bind(&d.role)
         .execute(&self.pool)
         .await?;
         Ok(())

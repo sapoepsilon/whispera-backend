@@ -76,6 +76,7 @@ variables, which win. Empty variables are ignored.
 | `WHISPERA_OIDC_AUTHORIZED_PARTIES` | Accepted `azp` values, comma-separated | — |
 | `WHISPERA_OIDC_JWKS_URI` | Skip discovery and use this JWKS URL | discovered |
 | `WHISPERA_OIDC_ALLOWED_ALGS` | e.g. `ES384` | `RS256,ES256` |
+| `WHISPERA_HOST_OWNERS` | Accounts allowed to own host devices (`role: "host"`), comma-separated `issuer\|subject` (TOML `[hosts] owners = [...]`; the env var replaces the list). See [Host devices](#host-devices) | none (no account may own a host) |
 | `APNS_AUTH_KEY_P8_FILE` or `APNS_AUTH_KEY_P8` | APNs `.p8` key (path, or PEM contents) | push off |
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC` | APNs key id, team id, app bundle id | push off |
 | `APNS_SANDBOX_URL` / `APNS_PRODUCTION_URL` | Send that environment's pushes to this URL instead of Apple (mock switch, see below) | Apple |
@@ -84,6 +85,32 @@ variables, which win. Empty variables are ignored.
 Relay caps (TOML `[relay]`): 64 KiB per ciphertext, TTL 1 day by default and
 7 days max, 1000 messages / 16 MiB queued per device, 100 messages per fetch,
 30 s max long-poll. Expired messages are purged every minute.
+
+### Host devices
+
+A host device is an always-on box (e.g. a homelab shell) that registers in
+its owner's account with `"role": "host"` and serves the Link API over the
+relay. Besides normal account scoping, the server checks the owner explicitly
+against `WHISPERA_HOST_OWNERS` / `[hosts] owners` (default: empty, so no
+account may own a host):
+
+- registering `role: "host"` from an account not on the list is `403 forbidden`;
+- a host whose account is not (or no longer) on the list gets `403 forbidden`
+  on every WL1 route, and is left out of `GET /v1/devices` and
+  `GET /v1/device/peers`;
+- `POST /v1/relay/send` and `/v1/notify` to such a host, or to any host of
+  another account, are answered exactly like an unknown recipient (`404`).
+
+Each entry is the account identity `issuer|subject` (split at the first `|`;
+a trailing `/` on the issuer is ignored):
+
+- static-token account `NAME` (from `NAME:sha256` in `WHISPERA_STATIC_TOKENS`): `static|NAME`;
+- OIDC account: the token's `iss` and `sub`, e.g. for Clerk
+  `https://clerk.<your-domain>|user_2abc…` (the Clerk user id is the `sub`).
+
+The allowlist is read at startup; after changing it, restart the server (with
+the edge relay on, the startup sync pushes each host's new `host_allowed` flag
+to the Worker).
 
 ### Account auth: static tokens
 
@@ -220,7 +247,7 @@ All bodies are JSON. Errors use one envelope:
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | `GET /v1/health` | — | — | `200 {"ok","service","version","protocol":1,"server_time","apns":"configured"\|"unconfigured"}` |
-| `POST /v1/devices` | account | `{"name","platform":"ios"\|"macos"\|"linux"\|"other","link_pubkey","approve_pubkey"?,"kem_pubkey"?,"apns"?:{"token","env":"sandbox"\|"production"}}` | `201` device |
+| `POST /v1/devices` | account | `{"name","platform":"ios"\|"macos"\|"linux"\|"other","link_pubkey","approve_pubkey"?,"kem_pubkey"?,"apns"?:{"token","env":"sandbox"\|"production"},"role"?:"host"}` | `201` device (with `"role":"host"` for a host; omitted otherwise); `403 forbidden` for a host from an account not on the host-owner list |
 | `GET /v1/devices` | account | — | `200 {"devices":[device…]}` (revoked ones included, with `revoked_at`) |
 | `DELETE /v1/devices/{id}` | account | — | `204`; `404` if not an active device of this account. Drops its mail and push token, ends its streams. |
 | `GET /v1/device/peers` | device | — | `200 {"devices":[…]}` — the caller's account devices |

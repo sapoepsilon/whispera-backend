@@ -159,7 +159,7 @@ be removed in a later change.
 | `ORIGIN_URL` | var | `wrangler.jsonc` (`https://api.mansurov.dev`) |
 | `WAKE_ON_QUEUE` | var | `wrangler.jsonc` (`"false"`) |
 | `CLOCK_SKEW_S` | var | `wrangler.jsonc` (`"60"`) |
-| `DEVICES` | KV | device cache `dev:<id>` -> `{device_id, account_id, platform, link_pub, revoked_at}` |
+| `DEVICES` | KV | device cache `dev:<id>` -> `{device_id, account_id, platform, link_pub, revoked_at, role?, host_allowed?}` (hosts only: `role: "host"`; usable only while the origin syncs `host_allowed: true`) |
 | `RELAY` | DO | `AccountRelay`, SQLite, migration tag `v1` |
 | `WHISPERA_RELAY_EDGE_ADMIN_URL` | origin env | enables the device webhook (with the HMAC) |
 | `WHISPERA_RELAY_EDGE_PUBLIC_URL` | origin env | advertises `relay_url` (the cutover switch) |

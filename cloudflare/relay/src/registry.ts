@@ -13,6 +13,15 @@ export interface DeviceRecord {
   platform: string;
   link_pub: string;
   revoked_at: number | null;
+  /** "host" for a host device; absent for an ordinary one. */
+  role?: string | null;
+  /** Hosts only: whether the account is on the origin's host-owner allowlist (recomputed on every sync). */
+  host_allowed?: boolean;
+}
+
+/** A host device whose account may not own hosts: refused as a caller, unknown as a recipient. */
+export function hostBlocked(rec: DeviceRecord): boolean {
+  return rec.role === "host" && rec.host_allowed !== true;
 }
 
 export class RegistryUnavailable extends Error {}
@@ -31,7 +40,9 @@ export function isDeviceRecord(v: unknown): v is DeviceRecord {
     r.account_id.length > 0 &&
     typeof r.platform === "string" &&
     typeof r.link_pub === "string" &&
-    (r.revoked_at === null || r.revoked_at === undefined || typeof r.revoked_at === "number")
+    (r.revoked_at === null || r.revoked_at === undefined || typeof r.revoked_at === "number") &&
+    (r.role === null || r.role === undefined || typeof r.role === "string") &&
+    (r.host_allowed === undefined || typeof r.host_allowed === "boolean")
   );
 }
 
@@ -43,6 +54,10 @@ export async function putDevice(env: Env, rec: DeviceRecord): Promise<void> {
     link_pub: rec.link_pub,
     revoked_at: rec.revoked_at ?? null,
   };
+  if (rec.role) {
+    clean.role = rec.role;
+    clean.host_allowed = rec.host_allowed === true;
+  }
   await env.DEVICES.put(kvKey(rec.device_id), JSON.stringify(clean), { expirationTtl: POSITIVE_TTL_S });
 }
 

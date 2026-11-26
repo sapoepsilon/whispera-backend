@@ -12,7 +12,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import { nowS, skewOf } from "./env";
 import { type ErrorCode, errorBody, RelayHttpError, statusOf } from "./errors";
-import { type DeviceRecord, lookupDevice, originFetch, RegistryUnavailable } from "./registry";
+import { type DeviceRecord, hostBlocked, lookupDevice, originFetch, RegistryUnavailable } from "./registry";
 import { decodeBase64Strict, isValidDeviceId } from "./wl1";
 
 export const LIMITS = {
@@ -36,6 +36,9 @@ const WAKE_INTERVAL_S = 60;
 const SSE_KEEPALIVE_MS = 15_000;
 const DEVICE_CACHE_S = 300;
 export const WS_CLOSE_REVOKED = 4401;
+/** Close code for a host device whose account was removed from the host-owner allowlist. */
+export const WS_CLOSE_FORBIDDEN = 4403;
+const HOST_REFUSED = "this host device's account is not allowed to own host devices";
 
 export interface RelayMessage {
   seq: number;
@@ -83,6 +86,7 @@ export class AccountRelay extends DurableObject<Env> {
           PRIMARY KEY (device, nonce)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS revoked (device TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS suspended (device TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS devices (
           device TEXT PRIMARY KEY,
           record TEXT NOT NULL,
@@ -146,6 +150,27 @@ export class AccountRelay extends DurableObject<Env> {
   /** Drops a cached record so the next lookup goes back to KV/origin (device changed). */
   async forget(deviceId: string): Promise<void> {
     this.sql.exec("DELETE FROM devices WHERE device = ?", deviceId);
+    this.sql.exec("DELETE FROM suspended WHERE device = ?", deviceId);
+  }
+
+  /**
+   * Origin-pushed host suspension (its account left the host-owner allowlist; KV may lag):
+   * refuse the device and close its sockets. Unlike revoke it keeps the mailbox, and a later
+   * sync with host_allowed: true (forget) lifts it.
+   */
+  async suspend(deviceId: string): Promise<number> {
+    this.sql.exec("INSERT OR REPLACE INTO suspended (device) VALUES (?)", deviceId);
+    this.sql.exec("DELETE FROM devices WHERE device = ?", deviceId);
+    const sockets = this.ctx.getWebSockets(deviceId);
+    for (const ws of sockets) {
+      try {
+        ws.close(WS_CLOSE_FORBIDDEN, "forbidden");
+      } catch {
+        // already closing
+      }
+    }
+    this.wake(deviceId);
+    return sockets.length;
   }
 
   // ------------------------------------------------------------ auth + registry
@@ -154,9 +179,14 @@ export class AccountRelay extends DurableObject<Env> {
     return this.sql.exec("SELECT 1 FROM revoked WHERE device = ?", deviceId).toArray().length > 0;
   }
 
+  private isSuspended(deviceId: string): boolean {
+    return this.sql.exec("SELECT 1 FROM suspended WHERE device = ?", deviceId).toArray().length > 0;
+  }
+
   /** Revocation then the replay cache (sign.rs order: revoked before signature, replay last). */
   private authorize(device: DeviceRecord, nonce: string, now: number): void {
     if (device.revoked_at !== null || this.isRevoked(device.device_id)) throw new RelayHttpError("auth_revoked");
+    if (hostBlocked(device) || this.isSuspended(device.device_id)) throw new RelayHttpError("forbidden", HOST_REFUSED);
     const skew = skewOf(this.env);
     const hit = this.sql
       .exec<{ exp: number }>("SELECT exp FROM nonces WHERE device = ? AND nonce = ?", device.device_id, nonce)
@@ -183,7 +213,7 @@ export class AccountRelay extends DurableObject<Env> {
 
   /** A same-account, active recipient, or null (unknown, revoked and other-account look the same). */
   private async recipient(accountId: string, id: string, now: number): Promise<DeviceRecord | null> {
-    if (!isValidDeviceId(id) || this.isRevoked(id)) return null;
+    if (!isValidDeviceId(id) || this.isRevoked(id) || this.isSuspended(id)) return null;
     const row = this.sql
       .exec<{ record: string; fetched_at: number }>("SELECT record, fetched_at FROM devices WHERE device = ?", id)
       .toArray()[0];
@@ -200,7 +230,7 @@ export class AccountRelay extends DurableObject<Env> {
       // Only cache this account's devices: another account's ids never enter this object.
       if (rec && rec.account_id === accountId) this.remember(rec, now);
     }
-    if (!rec || rec.account_id !== accountId || rec.revoked_at !== null) return null;
+    if (!rec || rec.account_id !== accountId || rec.revoked_at !== null || hostBlocked(rec)) return null;
     return rec;
   }
 
@@ -352,6 +382,7 @@ export class AccountRelay extends DurableObject<Env> {
       const woken = await this.waitFor(device.device_id, left);
       if (!woken) return Response.json({ messages: [] });
       if (this.isRevoked(device.device_id)) throw new RelayHttpError("auth_revoked");
+      if (this.isSuspended(device.device_id)) throw new RelayHttpError("forbidden", HOST_REFUSED);
     }
   }
 
@@ -379,7 +410,7 @@ export class AccountRelay extends DurableObject<Env> {
       }, SSE_KEEPALIVE_MS);
       try {
         for (;;) {
-          if (this.isRevoked(id)) break;
+          if (this.isRevoked(id) || this.isSuspended(id)) break;
           const msgs = this.fetchRows(id, cursor, LIMITS.fetchLimit, nowS());
           for (const m of msgs) {
             await writer.write(enc.encode(`event: message\nid: ${m.seq}\ndata: ${JSON.stringify(m)}\n\n`));
@@ -437,6 +468,10 @@ export class AccountRelay extends DurableObject<Env> {
     const now = nowS();
     if (this.isRevoked(att.deviceId)) {
       ws.close(WS_CLOSE_REVOKED, "auth_revoked");
+      return;
+    }
+    if (this.isSuspended(att.deviceId)) {
+      ws.close(WS_CLOSE_FORBIDDEN, "forbidden");
       return;
     }
     let frame: Record<string, unknown>;

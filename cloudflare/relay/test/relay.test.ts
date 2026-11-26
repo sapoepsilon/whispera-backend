@@ -414,6 +414,91 @@ describe("WebSocket", () => {
   });
 });
 
+describe("host devices", () => {
+  const ct = "AAEC";
+  /** status + body of a send, for "looks exactly like an unknown recipient" checks. */
+  async function sendResult(from: TestDevice, to: string): Promise<[number, unknown]> {
+    const r = await call(from, "POST", "/v1/relay/send", { to, ciphertext: ct });
+    return [r.status, await r.json()];
+  }
+
+  it("an allowed host relays with its account's devices", async () => {
+    const acct = newAccountId();
+    const host = await makeDevice(acct, "linux", { role: "host", hostAllowed: true });
+    const phone = await makeDevice(acct, "ios");
+    expect((await sendResult(phone, host.rec.device_id))[0]).toBe(201);
+    const r = await call(host, "GET", "/v1/relay/messages");
+    expect(r.status).toBe(200);
+    expect(((await r.json()) as Json).messages[0]).toMatchObject({ from: phone.rec.device_id, ciphertext: ct });
+    expect((await sendResult(host, phone.rec.device_id))[0]).toBe(201);
+  });
+
+  it("a host without host_allowed: true is forbidden and looks unknown as a recipient", async () => {
+    for (const hostAllowed of [false, undefined]) {
+      const acct = newAccountId();
+      const host = await makeDevice(acct, "linux", { role: "host", hostAllowed });
+      const phone = await makeDevice(acct, "ios");
+      const r = await call(host, "GET", "/v1/relay/messages");
+      expect(r.status).toBe(403);
+      expect(((await r.json()) as Json).error.code).toBe("forbidden");
+      const [s, body] = await sendResult(phone, host.rec.device_id);
+      expect(s).toBe(404);
+      expect([s, body]).toEqual(await sendResult(phone, newDeviceId()));
+    }
+  });
+
+  it("another account's host looks exactly like an unknown recipient", async () => {
+    const host = await makeDevice(newAccountId(), "linux", { role: "host", hostAllowed: true });
+    const [x] = await pair();
+    const [s, body] = await sendResult(x, host.rec.device_id);
+    expect(s).toBe(404);
+    expect([s, body]).toEqual(await sendResult(x, newDeviceId()));
+  });
+
+  it("an origin sync with host_allowed: false closes sockets with 4403 and refuses the host until re-allowed", async () => {
+    const acct = newAccountId();
+    const host = await makeDevice(acct, "linux", { role: "host", hostAllowed: true });
+    const phone = await makeDevice(acct, "ios");
+    await sendResult(phone, host.rec.device_id);
+    const m = await openSocket(host);
+    expect(await m.next()).toMatchObject({ t: "msg" });
+    const closed = new Promise<CloseEvent>((r) => m.ws.addEventListener("close", (e) => r(e as CloseEvent)));
+    const res = await admin({ devices: [{ ...host.rec, host_allowed: false }] });
+    expect(res.status).toBe(200);
+    expect((await closed).code).toBe(4403);
+    expect(await env.DEVICES.get(`dev:${host.rec.device_id}`, "json")).toMatchObject({ role: "host", host_allowed: false });
+    // The DO refuses it even if KV were stale.
+    await env.DEVICES.put(`dev:${host.rec.device_id}`, JSON.stringify(host.rec));
+    const r = await call(host, "GET", "/v1/relay/messages");
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as Json).error.code).toBe("forbidden");
+    const [s, body] = await sendResult(phone, host.rec.device_id);
+    expect([s, body]).toEqual(await sendResult(phone, newDeviceId()));
+    // Re-allowed: works again and the queued mail survived.
+    await admin({ devices: [{ ...host.rec, host_allowed: true }] });
+    const again = await call(host, "GET", "/v1/relay/messages");
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as Json).messages).toHaveLength(1);
+  });
+
+  it("a host suspension ends a pending long poll with forbidden", async () => {
+    const host = await makeDevice(newAccountId(), "linux", { role: "host", hostAllowed: true });
+    const poll = call(host, "GET", "/v1/relay/messages?wait=10");
+    await new Promise((r) => setTimeout(r, 200));
+    await admin({ devices: [{ ...host.rec, host_allowed: false }] });
+    const r = await poll;
+    expect(((await r.json()) as Json).error.code).toBe("forbidden");
+  });
+
+  it("admin sync keeps role and host_allowed and validates their types", async () => {
+    const rec = { device_id: newDeviceId(), account_id: newAccountId(), platform: "linux", link_pub: "BAAA", revoked_at: null, role: "host", host_allowed: true };
+    expect((await admin({ devices: [rec] })).status).toBe(200);
+    expect(await env.DEVICES.get(`dev:${rec.device_id}`, "json")).toEqual(rec);
+    expect((await admin({ devices: [{ ...rec, host_allowed: "yes" }] })).status).toBe(400);
+    expect((await admin({ devices: [{ ...rec, role: 1 }] })).status).toBe(400);
+  });
+});
+
 describe("admin sync", () => {
   it("rejects bad or stale signatures", async () => {
     expect((await admin({ devices: [] }, { secret: "wrong" })).status).toBe(403);

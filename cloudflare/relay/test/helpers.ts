@@ -43,10 +43,16 @@ export interface TestDevice {
   key: CryptoKeyPair;
 }
 
-export async function makeDevice(accountId: string, platform = "ios", opts: { store?: boolean } = {}): Promise<TestDevice> {
+export async function makeDevice(
+  accountId: string,
+  platform = "ios",
+  opts: { store?: boolean; role?: string; hostAllowed?: boolean } = {},
+): Promise<TestDevice> {
   const key = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
   const raw = new Uint8Array((await crypto.subtle.exportKey("raw", key.publicKey)) as ArrayBuffer);
   const rec: DeviceRecord = { device_id: newDeviceId(), account_id: accountId, platform, link_pub: b64(raw), revoked_at: null };
+  if (opts.role !== undefined) rec.role = opts.role;
+  if (opts.hostAllowed !== undefined) rec.host_allowed = opts.hostAllowed;
   if (opts.store !== false) await env.DEVICES.put(`dev:${rec.device_id}`, JSON.stringify(rec));
   return { rec, key };
 }

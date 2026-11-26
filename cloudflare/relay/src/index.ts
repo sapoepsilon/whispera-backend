@@ -10,6 +10,10 @@
 // | GET | /v1/relay/ws | WL1 device (WebSocket upgrade, hibernatable) |
 // | POST | /admin/v1/devices | WLADM1 HMAC (origin -> Worker device sync) |
 //
+// Host devices (record role "host") are usable only while the origin syncs host_allowed: true
+// (the account is on its host-owner allowlist). Otherwise they get 403 forbidden as callers and
+// look like unknown recipients, and their sockets are closed with 4403.
+//
 // Wire-compatible with whispera-server's relay routes; the registry, account auth, APNs and
 // /v1/notify stay on the origin.
 
@@ -18,12 +22,14 @@ import type { Env } from "./env";
 import { nowS, skewOf } from "./env";
 import { type ErrorCode, errorBody, errorResponse, statusOf } from "./errors";
 import { CTX_DEVICE, CTX_NONCE } from "./relay";
-import { type DeviceRecord, isDeviceRecord, lookupDevice, putDevice, RegistryUnavailable } from "./registry";
+import { type DeviceRecord, hostBlocked, isDeviceRecord, lookupDevice, putDevice, RegistryUnavailable } from "./registry";
 import { importLinkKey, isValidDeviceId, isValidNonce, signedHeadersFrom, verifyRequest } from "./wl1";
 
 export { AccountRelay } from "./relay";
 
 const VERSION = "0.1.0";
+/** Same message as the origin's 403 for a host whose account is not an allowlisted host owner. */
+const HOST_REFUSED = "this host device's account is not allowed to own host devices";
 /** Largest accepted request body (a 64 KiB ciphertext is ~87 KiB of base64 JSON). */
 const MAX_BODY_BYTES = 256 * 1024;
 const RELAY_ROUTES: Record<string, string> = {
@@ -102,6 +108,7 @@ async function relay(request: Request, url: URL, env: Env): Promise<Response> {
   }
   if (!device) return fail("auth_unknown_device");
   if (device.revoked_at !== null) return fail("auth_revoked");
+  if (hostBlocked(device)) return fail("forbidden", HOST_REFUSED);
   if (!isValidNonce(h.nonce)) return fail("auth_bad_signature");
   const body = await readBody(request);
   if (body === null) return fail("payload_too_large", "request body too large");
@@ -146,6 +153,7 @@ async function adminDevices(request: Request, url: URL, env: Env): Promise<Respo
     await putDevice(env, d);
     const stub = env.RELAY.getByName(d.account_id);
     if (d.revoked_at !== null && d.revoked_at !== undefined) await stub.revoke(d.device_id, d.revoked_at);
+    else if (hostBlocked(d)) await stub.suspend(d.device_id);
     else await stub.forget(d.device_id);
   }
   return Response.json({ ok: true, stored: devices.length });

@@ -73,17 +73,15 @@ impl HostOwners {
     }
 
     /// True when the account with internal id `account_id` may own host
-    /// devices. Unknown accounts are not allowed.
+    /// devices, as decided by [`crate::entitlements::account_can_use_host`].
+    /// Unknown accounts are not allowed.
     pub async fn allows_account(
         &self,
         store: &Store,
         account_id: &str,
     ) -> whispera_store::Result<bool> {
-        if self.is_empty() {
-            return Ok(false);
-        }
         Ok(match store.get_account(account_id).await? {
-            Some(a) => self.contains(&a.issuer, &a.subject),
+            Some(a) => crate::entitlements::account_can_use_host(self, &a),
             None => false,
         })
     }

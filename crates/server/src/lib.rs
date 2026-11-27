@@ -38,6 +38,7 @@
 //! via `/v1/device/alerts` (see [`presence`]).
 
 pub mod config;
+pub mod entitlements;
 pub mod hosts;
 pub mod presence;
 pub mod ratelimit;
@@ -563,7 +564,8 @@ async fn register_device(
             return Err(ApiError::bad("apns.token must be 64-200 hex characters"));
         }
     }
-    if req.role == Some(DeviceRole::Host) && !state.host_owners.contains(&acc.issuer, &acc.subject)
+    if req.role == Some(DeviceRole::Host)
+        && !entitlements::account_can_use_host(&state.host_owners, &acc)
     {
         tracing::warn!(account = %acc.id, "host device registration refused: not a host owner");
         return Err(ApiError::new(

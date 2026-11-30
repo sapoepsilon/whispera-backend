@@ -41,7 +41,8 @@ toml = "0.8"
 sha2.workspace = true
 hex.workspace = true
 hmac = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+multer = "3"
 
 [dev-dependencies]
 tempfile = "3"

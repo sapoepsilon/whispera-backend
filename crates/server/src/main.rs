@@ -125,6 +125,16 @@ async fn run() -> Result<(), String> {
         device_webhook = edge.webhook_enabled(),
         "edge relay"
     );
+    let stt = &cfg.stt_settings;
+    tracing::info!(
+        upstream = stt.upstream_url.as_deref().unwrap_or("-"),
+        accounts = stt.accounts.len(),
+        models = stt.models.len(),
+        max_upload_bytes = stt.max_upload_bytes,
+        max_concurrency = stt.max_concurrency,
+        daily_seconds = stt.daily_seconds,
+        "hosted stt"
+    );
     let state = AppState::new(store, auth, pusher, Settings::from_config(&cfg));
     spawn_maintenance(state.clone());
     whispera_server::relay_edge::spawn_full_sync(state.clone());

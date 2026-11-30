@@ -21,6 +21,16 @@ pub fn account_can_use_host(owners: &HostOwners, account: &Account) -> bool {
     owners.contains(&account.issuer, &account.subject)
 }
 
+/// True when `account` may use the hosted STT passthrough (`/v1/stt/*`),
+/// which spends homelab GPU time on the account's audio.
+///
+/// Today this is fed only by the operator allowlist (`WHISPERA_STT_ACCOUNTS` /
+/// `[stt] accounts`, same `issuer|subject` format as the host owners), so it
+/// is owner-only. A subscription tier plugs in here and nowhere else.
+pub fn account_can_use_hosted_stt(accounts: &HostOwners, account: &Account) -> bool {
+    accounts.contains(&account.issuer, &account.subject)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,5 +59,17 @@ mod tests {
             &HostOwners::default(),
             &acc("static", "me")
         ));
+    }
+
+    #[test]
+    fn hosted_stt_entitlement_follows_its_own_allowlist() {
+        let stt = HostOwners::from_spec("https://clerk.example|user_owner").unwrap();
+        let owner = acc("https://clerk.example", "user_owner");
+        assert!(account_can_use_hosted_stt(&stt, &owner));
+        assert!(!account_can_use_hosted_stt(
+            &stt,
+            &acc("https://clerk.example", "user_other")
+        ));
+        assert!(!account_can_use_hosted_stt(&HostOwners::default(), &owner));
     }
 }

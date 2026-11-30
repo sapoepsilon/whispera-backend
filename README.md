@@ -77,6 +77,13 @@ variables, which win. Empty variables are ignored.
 | `WHISPERA_OIDC_JWKS_URI` | Skip discovery and use this JWKS URL | discovered |
 | `WHISPERA_OIDC_ALLOWED_ALGS` | e.g. `ES384` | `RS256,ES256` |
 | `WHISPERA_HOST_OWNERS` | Accounts allowed to own host devices (`role: "host"`), comma-separated `issuer\|subject` (TOML `[hosts] owners = [...]`; the env var replaces the list). See [Host devices](#host-devices) | none (no account may own a host) |
+| `WHISPERA_STT_UPSTREAM_URL` | OpenAI-compatible STT base URL (e.g. speaches `http://10.0.0.5:8000/v1`); turns on `/v1/stt/*`. See [Hosted STT](#hosted-stt) | off |
+| `WHISPERA_STT_ACCOUNTS` | Accounts allowed to use hosted STT, `issuer\|subject` like `WHISPERA_HOST_OWNERS` (TOML `[stt] accounts`) | none |
+| `WHISPERA_STT_MODELS` | Upstream model ids clients may use, comma-separated | `Systran/faster-distil-whisper-large-v3,deepdml/faster-whisper-large-v3-turbo-ct2` |
+| `WHISPERA_STT_MAX_UPLOAD_BYTES` | Per-request upload limit for `/v1/stt/audio/*` (the global JSON limit does not apply there) | `26214400` (25 MiB) |
+| `WHISPERA_STT_MAX_CONCURRENCY` / `WHISPERA_STT_MAX_PER_ACCOUNT` | In-flight STT requests, total / per account | `4` / `2` |
+| `WHISPERA_STT_DAILY_SECONDS` | Audio seconds per account per UTC day (`0` = unlimited) | `3600` |
+| `WHISPERA_STT_TIMEOUT_SECS` | Upstream request timeout, upload included | `120` |
 | `APNS_AUTH_KEY_P8_FILE` or `APNS_AUTH_KEY_P8` | APNs `.p8` key (path, or PEM contents) | push off |
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC` | APNs key id, team id, app bundle id | push off |
 | `APNS_SANDBOX_URL` / `APNS_PRODUCTION_URL` | Send that environment's pushes to this URL instead of Apple (mock switch, see below) | Apple |
@@ -111,6 +118,32 @@ a trailing `/` on the issuer is ignored):
 The allowlist is read at startup; after changing it, restart the server (with
 the edge relay on, the startup sync pushes each host's new `host_allowed` flag
 to the Worker).
+
+### Hosted STT
+
+With `WHISPERA_STT_UPSTREAM_URL` set, the server proxies the OpenAI audio API
+to that (LAN-only, keyless) transcription server for entitled accounts
+(`WHISPERA_STT_ACCOUNTS`, default: nobody), and `/v1/health` reports
+`"stt": true`. The routes do not exist otherwise (`404`).
+
+- `POST /v1/stt/audio/transcriptions` and `POST /v1/stt/audio/translations`:
+  the OpenAI multipart body (`file`, `model`, optional `language`, `prompt`,
+  `response_format`, `temperature`, ...), streamed to the upstream unchanged.
+  The upstream status, `Content-Type` and body come back as-is.
+- `GET /v1/stt/models`: the upstream model list, filtered to `WHISPERA_STT_MODELS`.
+
+Errors (§13 envelope): `401` missing/invalid bearer, `403 forbidden` account
+not entitled, `400 bad_request` not multipart, `model` missing or not allowed,
+or `file` missing, `413 payload_too_large`, `429 rate_limited` (too many
+concurrent requests, `Retry-After: 2`), `429 quota_exceeded` (daily audio
+quota used up, `Retry-After` = seconds to 00:00 UTC), `503 stt_unavailable`
+(upstream unreachable), `504 upstream_timeout`, `502 upstream_error`.
+
+Usage is charged per successful request: the upstream's `duration`
+(`response_format=verbose_json`), else the WAV header (`data` bytes /
+`byte_rate`), else file bytes / 16000 (128 kbit/s), rounded up to whole
+seconds. The quota is checked before a request starts, so the last request of
+the day may run over. Audio and transcripts are never logged.
 
 ### Account auth: static tokens
 
@@ -246,7 +279,7 @@ All bodies are JSON. Errors use one envelope:
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| `GET /v1/health` | — | — | `200 {"ok","service","version","protocol":1,"server_time","apns":"configured"\|"unconfigured"}` |
+| `GET /v1/health` | — | — | `200 {"ok","service","version","protocol":1,"server_time","apns":"configured"\|"unconfigured","relay_url"?,"stt"?:true}` |
 | `POST /v1/devices` | account | `{"name","platform":"ios"\|"macos"\|"linux"\|"other","link_pubkey","approve_pubkey"?,"kem_pubkey"?,"apns"?:{"token","env":"sandbox"\|"production"},"role"?:"host"}` | `201` device (with `"role":"host"` for a host; omitted otherwise); `403 forbidden` for a host from an account not on the host-owner list |
 | `GET /v1/devices` | account | — | `200 {"devices":[device…]}` (revoked ones included, with `revoked_at`) |
 | `DELETE /v1/devices/{id}` | account | — | `204`; `404` if not an active device of this account. Drops its mail and push token, ends its streams. |

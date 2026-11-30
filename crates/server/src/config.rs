@@ -12,6 +12,7 @@ use whispera_relay::RelayLimits;
 
 use crate::hosts::HostOwners;
 use crate::relay_edge::{AdminSecret, EdgeSettings};
+use crate::stt_proxy::SttSettings;
 
 /// Minimum admin HMAC secret length in bytes (e.g. `openssl rand -hex 32`).
 pub const MIN_ADMIN_SECRET_BYTES: usize = 32;
@@ -148,6 +149,28 @@ pub struct HostsConfig {
     pub owners: Vec<String>,
 }
 
+/// `[stt]`: the hosted STT passthrough (`/v1/stt/*`). Off unless
+/// `upstream_url` (`WHISPERA_STT_UPSTREAM_URL`) is set. Every field has an
+/// environment override; see [`SttSettings`] for the defaults.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SttConfig {
+    /// OpenAI-compatible base URL, e.g. `http://speaches:8000/v1`.
+    pub upstream_url: Option<String>,
+    /// Accounts allowed to use hosted STT, as `issuer|subject`
+    /// (`WHISPERA_STT_ACCOUNTS`, comma-separated). Empty = nobody.
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    /// Upstream model ids clients may request (`WHISPERA_STT_MODELS`).
+    pub models: Option<Vec<String>>,
+    pub max_upload_bytes: Option<usize>,
+    pub max_concurrency: Option<usize>,
+    pub max_per_account: Option<usize>,
+    /// Audio seconds per account per UTC day; 0 = unlimited.
+    pub daily_seconds: Option<i64>,
+    pub timeout_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -189,6 +212,11 @@ pub struct Config {
     /// Parsed from `[hosts]` and `WHISPERA_HOST_OWNERS` by [`Config::load`].
     #[serde(skip)]
     pub host_owners: HostOwners,
+    #[serde(default)]
+    pub stt: SttConfig,
+    /// Filled from `[stt]` and the environment by [`Config::load`].
+    #[serde(skip)]
+    pub stt_settings: SttSettings,
 }
 
 fn list(v: &str) -> Vec<String> {
@@ -232,6 +260,22 @@ impl Config {
         cfg.relay_edge_settings.admin_url = cfg.relay_edge.admin_url.clone();
         cfg.host_owners = HostOwners::parse(&cfg.hosts.owners)
             .map_err(|e| ConfigError::Invalid(format!("hosts.owners: {e}")))?;
+        let st = &cfg.stt;
+        let mut ss = SttSettings {
+            upstream_url: st.upstream_url.clone(),
+            accounts: HostOwners::parse(&st.accounts)
+                .map_err(|e| ConfigError::Invalid(format!("stt.accounts: {e}")))?,
+            ..SttSettings::default()
+        };
+        if let Some(m) = &st.models {
+            ss.models = m.clone();
+        }
+        ss.max_upload_bytes = st.max_upload_bytes.unwrap_or(ss.max_upload_bytes);
+        ss.max_concurrency = st.max_concurrency.unwrap_or(ss.max_concurrency);
+        ss.max_per_account = st.max_per_account.unwrap_or(ss.max_per_account);
+        ss.daily_seconds = st.daily_seconds.unwrap_or(ss.daily_seconds);
+        ss.timeout_secs = st.timeout_secs.unwrap_or(ss.timeout_secs);
+        cfg.stt_settings = ss;
         Ok(cfg)
     }
 
@@ -291,6 +335,35 @@ impl Config {
         if let Some(v) = get("WHISPERA_HOST_OWNERS") {
             self.host_owners = HostOwners::from_spec(&v)
                 .map_err(|e| ConfigError::Invalid(format!("WHISPERA_HOST_OWNERS: {e}")))?;
+        }
+        let stt = &mut self.stt_settings;
+        if let Some(v) = get("WHISPERA_STT_UPSTREAM_URL") {
+            stt.upstream_url = Some(v);
+        }
+        stt.upstream_url = stt.upstream_url.take().map(trim_url);
+        if let Some(v) = get("WHISPERA_STT_ACCOUNTS") {
+            stt.accounts = HostOwners::from_spec(&v)
+                .map_err(|e| ConfigError::Invalid(format!("WHISPERA_STT_ACCOUNTS: {e}")))?;
+        }
+        if let Some(v) = get("WHISPERA_STT_MODELS") {
+            stt.models = list(&v);
+        }
+        if let Some(v) = get("WHISPERA_STT_MAX_UPLOAD_BYTES") {
+            stt.max_upload_bytes = v
+                .parse()
+                .map_err(|_| bad("WHISPERA_STT_MAX_UPLOAD_BYTES"))?;
+        }
+        if let Some(v) = get("WHISPERA_STT_MAX_CONCURRENCY") {
+            stt.max_concurrency = v.parse().map_err(|_| bad("WHISPERA_STT_MAX_CONCURRENCY"))?;
+        }
+        if let Some(v) = get("WHISPERA_STT_MAX_PER_ACCOUNT") {
+            stt.max_per_account = v.parse().map_err(|_| bad("WHISPERA_STT_MAX_PER_ACCOUNT"))?;
+        }
+        if let Some(v) = get("WHISPERA_STT_DAILY_SECONDS") {
+            stt.daily_seconds = v.parse().map_err(|_| bad("WHISPERA_STT_DAILY_SECONDS"))?;
+        }
+        if let Some(v) = get("WHISPERA_STT_TIMEOUT_SECS") {
+            stt.timeout_secs = v.parse().map_err(|_| bad("WHISPERA_STT_TIMEOUT_SECS"))?;
         }
         let tokens = get("WHISPERA_STATIC_TOKENS");
         let issuer = get("WHISPERA_OIDC_ISSUER");
@@ -391,6 +464,27 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "relay_edge admin_url requires RELAY_ADMIN_HMAC or RELAY_ADMIN_HMAC_FILE".into(),
             ));
+        }
+        let stt = &self.stt_settings;
+        if let Some(u) = &stt.upstream_url {
+            if !(u.starts_with("http://") || u.starts_with("https://")) || u.contains('@') {
+                return Err(ConfigError::Invalid(
+                    "stt upstream_url must be an http:// or https:// URL without credentials"
+                        .into(),
+                ));
+            }
+            if stt.models.is_empty()
+                || stt.max_upload_bytes == 0
+                || stt.max_concurrency == 0
+                || stt.max_per_account == 0
+                || stt.timeout_secs == 0
+                || stt.daily_seconds < 0
+            {
+                return Err(ConfigError::Invalid(
+                    "stt limits must be positive (daily_seconds: 0 = unlimited) and models non-empty"
+                        .into(),
+                ));
+            }
         }
         let l = self.relay.limits();
         if l.max_ciphertext_bytes == 0 || l.default_ttl_s == 0 || l.fetch_limit < 1 {
@@ -639,6 +733,60 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(e.to_string().contains("WHISPERA_HOST_OWNERS"), "{e}");
+    }
+
+    #[test]
+    fn stt_off_by_default_and_from_env() {
+        let h = whispera_auth::hash_token("t");
+        let tokens = format!("me:{h}");
+        let c = Config::load(env(&[("WHISPERA_STATIC_TOKENS", &tokens)])).unwrap();
+        assert!(c.stt_settings.upstream_url.is_none());
+        assert!(c.stt_settings.accounts.is_empty());
+        assert_eq!(c.stt_settings.max_upload_bytes, 25 * 1024 * 1024);
+        assert_eq!(c.stt_settings.max_concurrency, 4);
+        assert_eq!(c.stt_settings.max_per_account, 2);
+
+        let c = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &tokens),
+            ("WHISPERA_STT_UPSTREAM_URL", "http://10.0.0.5:8000/v1/"),
+            ("WHISPERA_STT_ACCOUNTS", "static|me"),
+            ("WHISPERA_STT_MODELS", "a, b"),
+            ("WHISPERA_STT_MAX_UPLOAD_BYTES", "1000"),
+            ("WHISPERA_STT_DAILY_SECONDS", "60"),
+        ]))
+        .unwrap();
+        let s = &c.stt_settings;
+        assert_eq!(s.upstream_url.as_deref(), Some("http://10.0.0.5:8000/v1"));
+        assert!(s.accounts.contains("static", "me"));
+        assert_eq!(s.models, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(s.max_upload_bytes, 1000);
+        assert_eq!(s.daily_seconds, 60);
+
+        let c = Config::from_toml(
+            r#"
+            [stt]
+            upstream_url = "http://stt:8000/v1"
+            accounts = ["static|me"]
+            max_concurrency = 8
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.stt_settings.max_concurrency, 8);
+        assert!(c.stt_settings.accounts.contains("static", "me"));
+
+        for (k, v) in [
+            ("WHISPERA_STT_UPSTREAM_URL", "ftp://x"),
+            ("WHISPERA_STT_ACCOUNTS", "me"),
+            ("WHISPERA_STT_MAX_CONCURRENCY", "many"),
+        ] {
+            let e = Config::load(env(&[
+                ("WHISPERA_STATIC_TOKENS", &tokens),
+                ("WHISPERA_STT_UPSTREAM_URL", "http://stt:8000/v1"),
+                (k, v),
+            ]))
+            .unwrap_err();
+            assert!(e.to_string().to_lowercase().contains("stt"), "{k}: {e}");
+        }
     }
 
     fn tempfile_dir(tag: &str) -> PathBuf {

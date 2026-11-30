@@ -17,6 +17,9 @@
 //! | POST | `/v1/relay/ack` | WL1 device |
 //! | GET | `/v1/relay/stream` | WL1 device (SSE) |
 //! | POST | `/v1/notify` | WL1 device (kinds below) |
+//! | POST | `/v1/stt/audio/transcriptions` | account bearer + hosted-STT entitlement |
+//! | POST | `/v1/stt/audio/translations` | account bearer + hosted-STT entitlement |
+//! | GET | `/v1/stt/models` | account bearer + hosted-STT entitlement |
 //! | GET | `/internal/v1/devices/{id}` | WLADM1 admin HMAC (edge relay only) |
 //! | POST | `/internal/v1/relay/presence` | WLADM1 admin HMAC (edge relay only) |
 //! | POST | `/internal/v1/relay/wake` | WLADM1 admin HMAC (edge relay only) |
@@ -29,7 +32,8 @@
 //! `/v1/relay/send` and `/v1/notify`.
 //!
 //! The `/internal/v1/*` routes exist only when the edge-relay admin secret is
-//! configured (see [`relay_edge`]).
+//! configured (see [`relay_edge`]); the `/v1/stt/*` routes only when an STT
+//! upstream is configured (see [`stt_proxy`]).
 //!
 //! `/v1/notify` kinds: absent (legacy generic alert), `approval`,
 //! `approval.resolved`, `agent.event` (sealed required) and
@@ -43,6 +47,7 @@ pub mod hosts;
 pub mod presence;
 pub mod ratelimit;
 pub mod relay_edge;
+pub mod stt_proxy;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -249,6 +254,8 @@ pub struct AppState {
     pub edge: Arc<relay_edge::Edge>,
     /// Accounts allowed to own host devices (empty = none).
     pub host_owners: Arc<HostOwners>,
+    /// Hosted STT passthrough (off unless an upstream is configured).
+    pub stt: Arc<stt_proxy::Stt>,
 }
 
 /// Default `/v1/notify` quota per sender device: 30/min, burst 10.
@@ -274,6 +281,8 @@ pub struct Settings {
     pub edge: relay_edge::EdgeSettings,
     /// Accounts allowed to own host devices; default = none.
     pub host_owners: HostOwners,
+    /// Hosted STT passthrough; default = off.
+    pub stt: stt_proxy::SttSettings,
 }
 
 impl Default for Settings {
@@ -291,6 +300,7 @@ impl Default for Settings {
             mac_unreachable_tick_secs: presence::DEFAULT_TICK_SECS,
             edge: relay_edge::EdgeSettings::default(),
             host_owners: HostOwners::default(),
+            stt: stt_proxy::SttSettings::default(),
         }
     }
 }
@@ -310,6 +320,7 @@ impl Settings {
             mac_unreachable_tick_secs: c.mac_unreachable_tick_secs,
             edge: c.relay_edge_settings.clone(),
             host_owners: c.host_owners.clone(),
+            stt: c.stt_settings.clone(),
         }
     }
 }
@@ -339,6 +350,7 @@ impl AppState {
             mac_unreachable_tick: Duration::from_secs(s.mac_unreachable_tick_secs),
             edge: Arc::new(relay_edge::Edge::new(s.edge)),
             host_owners: Arc::new(s.host_owners),
+            stt: Arc::new(stt_proxy::Stt::new(s.stt)),
         }
     }
 }
@@ -348,6 +360,9 @@ pub fn router(state: AppState) -> Router {
     let mut app = Router::new();
     if state.edge.settings.secret.is_some() {
         app = app.merge(relay_edge::internal_routes());
+    }
+    if state.stt.enabled() {
+        app = app.merge(stt_proxy::routes());
     }
     app.route("/v1/health", get(health))
         .route("/v1/devices", post(register_device).get(list_devices))
@@ -486,6 +501,7 @@ async fn health(State(state): State<AppState>) -> Response {
         }
         .into(),
         relay_url: state.edge.settings.public_url.clone(),
+        stt: state.stt.enabled(),
     };
     let status = if db_ok {
         StatusCode::OK

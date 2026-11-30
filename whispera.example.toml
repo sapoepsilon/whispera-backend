@@ -67,3 +67,9 @@ max_wait_s = 30
 # Env: WHISPERA_HOST_OWNERS (comma-separated; replaces this list).
 # [hosts]
 # owners = ["static|me"]
+
+# Hosted STT passthrough (/v1/stt/*), off unless upstream_url is set.
+# [stt]
+# upstream_url = "http://speaches:8000/v1"
+# accounts = ["static|me"]
+# daily_seconds = 3600

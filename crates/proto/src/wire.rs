@@ -369,6 +369,10 @@ pub struct Health {
     /// advertises one; absent means "use this server for relay calls".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    /// True when the hosted STT passthrough (`/v1/stt/*`) is configured.
+    /// Absent means it is not offered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stt: bool,
 }
 
 #[cfg(test)]
@@ -386,9 +390,11 @@ mod tests {
             server_time: 5,
             apns: "unconfigured".into(),
             relay_url: None,
+            stt: false,
         };
         let v = serde_json::to_value(&h).unwrap();
         assert!(v.get("relay_url").is_none());
+        assert!(v.get("stt").is_none());
         let back: Health = serde_json::from_value(v).unwrap();
         assert_eq!(back, h);
         h.relay_url = Some("https://relay.example.com".into());

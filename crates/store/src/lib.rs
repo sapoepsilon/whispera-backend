@@ -267,6 +267,36 @@ impl Store {
             .transpose()
     }
 
+    // ---- hosted STT usage ----
+
+    /// Audio seconds `account_id` has used on UTC day `day` (unix seconds / 86400).
+    pub async fn stt_seconds_used(&self, account_id: &str, day: i64) -> Result<i64> {
+        Ok(
+            sqlx::query("SELECT seconds FROM stt_usage WHERE account_id = $1 AND day = $2")
+                .bind(account_id)
+                .bind(day)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|r| r.try_get::<i64, _>("seconds"))
+                .transpose()?
+                .unwrap_or(0),
+        )
+    }
+
+    /// Add `seconds` to `account_id`'s usage on `day`; returns the new total.
+    pub async fn add_stt_seconds(&self, account_id: &str, day: i64, seconds: i64) -> Result<i64> {
+        sqlx::query(
+            "INSERT INTO stt_usage (account_id, day, seconds) VALUES ($1, $2, $3) \
+             ON CONFLICT (account_id, day) DO UPDATE SET seconds = stt_usage.seconds + excluded.seconds",
+        )
+        .bind(account_id)
+        .bind(day)
+        .bind(seconds)
+        .execute(&self.pool)
+        .await?;
+        self.stt_seconds_used(account_id, day).await
+    }
+
     // ---- devices ----
 
     pub async fn insert_device(&self, d: &Device) -> Result<()> {

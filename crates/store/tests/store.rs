@@ -332,3 +332,16 @@ async fn mac_unreachable_bookkeeping_on(s: Store) {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn stt_usage_accumulates_per_account_and_day() {
+    let (_dir, stores) = stores().await;
+    for s in stores {
+        assert_eq!(s.stt_seconds_used("acc_a", 20_000).await.unwrap(), 0);
+        assert_eq!(s.add_stt_seconds("acc_a", 20_000, 7).await.unwrap(), 7);
+        assert_eq!(s.add_stt_seconds("acc_a", 20_000, 5).await.unwrap(), 12);
+        assert_eq!(s.add_stt_seconds("acc_b", 20_000, 3).await.unwrap(), 3);
+        assert_eq!(s.add_stt_seconds("acc_a", 20_001, 1).await.unwrap(), 1);
+        assert_eq!(s.stt_seconds_used("acc_a", 20_000).await.unwrap(), 12);
+    }
+}

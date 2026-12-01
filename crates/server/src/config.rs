@@ -11,6 +11,7 @@ use whispera_auth::{AuthConfig, OidcConfig};
 use whispera_relay::RelayLimits;
 
 use crate::hosts::HostOwners;
+use crate::recordings::{RecordingsSettings, DEFAULT_DIR};
 use crate::relay_edge::{AdminSecret, EdgeSettings};
 use crate::stt_proxy::SttSettings;
 
@@ -171,6 +172,19 @@ pub struct SttConfig {
     pub timeout_secs: Option<u64>,
 }
 
+/// `[recordings]`: server-side audio history (needs hosted STT). On by
+/// default at [`DEFAULT_DIR`]; `dir = "off"` (`WHISPERA_RECORDINGS_DIR=off`)
+/// turns it off.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingsConfig {
+    pub dir: Option<String>,
+    /// Days to keep a recording after it was stored; 0 = forever.
+    pub retention_days: Option<i64>,
+    /// Stored audio bytes per account.
+    pub max_bytes_per_account: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -217,6 +231,11 @@ pub struct Config {
     /// Filled from `[stt]` and the environment by [`Config::load`].
     #[serde(skip)]
     pub stt_settings: SttSettings,
+    #[serde(default)]
+    pub recordings: RecordingsConfig,
+    /// Filled from `[recordings]` and the environment by [`Config::load`].
+    #[serde(skip)]
+    pub recordings_settings: RecordingsSettings,
 }
 
 fn list(v: &str) -> Vec<String> {
@@ -276,6 +295,13 @@ impl Config {
         ss.daily_seconds = st.daily_seconds.unwrap_or(ss.daily_seconds);
         ss.timeout_secs = st.timeout_secs.unwrap_or(ss.timeout_secs);
         cfg.stt_settings = ss;
+        let rc = &cfg.recordings;
+        let d = RecordingsSettings::default();
+        cfg.recordings_settings = RecordingsSettings {
+            dir: recordings_dir(rc.dir.as_deref().unwrap_or(DEFAULT_DIR)),
+            retention_days: rc.retention_days.unwrap_or(d.retention_days),
+            max_bytes_per_account: rc.max_bytes_per_account.unwrap_or(d.max_bytes_per_account),
+        };
         Ok(cfg)
     }
 
@@ -364,6 +390,20 @@ impl Config {
         }
         if let Some(v) = get("WHISPERA_STT_TIMEOUT_SECS") {
             stt.timeout_secs = v.parse().map_err(|_| bad("WHISPERA_STT_TIMEOUT_SECS"))?;
+        }
+        let rec = &mut self.recordings_settings;
+        if let Some(v) = get("WHISPERA_RECORDINGS_DIR") {
+            rec.dir = recordings_dir(&v);
+        }
+        if let Some(v) = get("WHISPERA_RECORDINGS_RETENTION_DAYS") {
+            rec.retention_days = v
+                .parse()
+                .map_err(|_| bad("WHISPERA_RECORDINGS_RETENTION_DAYS"))?;
+        }
+        if let Some(v) = get("WHISPERA_RECORDINGS_MAX_BYTES") {
+            rec.max_bytes_per_account = v
+                .parse()
+                .map_err(|_| bad("WHISPERA_RECORDINGS_MAX_BYTES"))?;
         }
         let tokens = get("WHISPERA_STATIC_TOKENS");
         let issuer = get("WHISPERA_OIDC_ISSUER");
@@ -486,12 +526,29 @@ impl Config {
                 ));
             }
         }
+        let rec = &self.recordings_settings;
+        if rec.retention_days < 0 || rec.max_bytes_per_account == 0 {
+            return Err(ConfigError::Invalid(
+                "recordings retention_days must be >= 0 and max_bytes_per_account > 0".into(),
+            ));
+        }
+        if rec.dir.as_ref().is_some_and(|d| !d.is_absolute()) {
+            return Err(ConfigError::Invalid(
+                "recordings dir must be an absolute path (or \"off\")".into(),
+            ));
+        }
         let l = self.relay.limits();
         if l.max_ciphertext_bytes == 0 || l.default_ttl_s == 0 || l.fetch_limit < 1 {
             return Err(ConfigError::Invalid("relay limits must be positive".into()));
         }
         Ok(())
     }
+}
+
+/// `"off"` / empty = disabled.
+fn recordings_dir(v: &str) -> Option<PathBuf> {
+    let v = v.trim();
+    (!v.is_empty() && v != "off").then(|| PathBuf::from(v))
 }
 
 fn trim_url(u: String) -> String {
@@ -786,6 +843,44 @@ mod tests {
             ]))
             .unwrap_err();
             assert!(e.to_string().to_lowercase().contains("stt"), "{k}: {e}");
+        }
+    }
+
+    #[test]
+    fn recordings_config() {
+        let h = whispera_auth::hash_token("t");
+        let tokens = format!("me:{h}");
+        let c = Config::load(env(&[("WHISPERA_STATIC_TOKENS", &tokens)])).unwrap();
+        let r = &c.recordings_settings;
+        assert_eq!(r.dir.as_deref(), Some(std::path::Path::new(DEFAULT_DIR)));
+        assert_eq!(r.retention_days, 30);
+        assert_eq!(r.max_bytes_per_account, 2 * 1024 * 1024 * 1024);
+        let c = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &tokens),
+            ("WHISPERA_RECORDINGS_DIR", "off"),
+        ]))
+        .unwrap();
+        assert!(c.recordings_settings.dir.is_none());
+        let c = Config::load(env(&[
+            ("WHISPERA_STATIC_TOKENS", &tokens),
+            ("WHISPERA_RECORDINGS_DIR", "/srv/rec"),
+            ("WHISPERA_RECORDINGS_RETENTION_DAYS", "7"),
+            ("WHISPERA_RECORDINGS_MAX_BYTES", "1000"),
+        ]))
+        .unwrap();
+        let r = &c.recordings_settings;
+        assert_eq!(r.dir.as_deref(), Some(std::path::Path::new("/srv/rec")));
+        assert_eq!((r.retention_days, r.max_bytes_per_account), (7, 1000));
+        for (k, v) in [
+            ("WHISPERA_RECORDINGS_DIR", "relative/dir"),
+            ("WHISPERA_RECORDINGS_RETENTION_DAYS", "-1"),
+            ("WHISPERA_RECORDINGS_MAX_BYTES", "lots"),
+        ] {
+            let e = Config::load(env(&[("WHISPERA_STATIC_TOKENS", &tokens), (k, v)])).unwrap_err();
+            assert!(
+                e.to_string().to_lowercase().contains("recordings"),
+                "{k}: {e}"
+            );
         }
     }
 

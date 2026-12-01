@@ -84,6 +84,9 @@ variables, which win. Empty variables are ignored.
 | `WHISPERA_STT_MAX_CONCURRENCY` / `WHISPERA_STT_MAX_PER_ACCOUNT` | In-flight STT requests, total / per account | `4` / `2` |
 | `WHISPERA_STT_DAILY_SECONDS` | Audio seconds per account per UTC day (`0` = unlimited) | `3600` |
 | `WHISPERA_STT_TIMEOUT_SECS` | Upstream request timeout, upload included | `120` |
+| `WHISPERA_RECORDINGS_DIR` | Where server-side recordings are stored (needs hosted STT); `off` disables. See [Recordings](#recordings) | `/var/lib/whispera/recordings` |
+| `WHISPERA_RECORDINGS_RETENTION_DAYS` | Days a recording is kept after it was stored (`0` = forever); swept hourly | `30` |
+| `WHISPERA_RECORDINGS_MAX_BYTES` | Stored audio bytes per account | `2147483648` (2 GiB) |
 | `APNS_AUTH_KEY_P8_FILE` or `APNS_AUTH_KEY_P8` | APNs `.p8` key (path, or PEM contents) | push off |
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC` | APNs key id, team id, app bundle id | push off |
 | `APNS_SANDBOX_URL` / `APNS_PRODUCTION_URL` | Send that environment's pushes to this URL instead of Apple (mock switch, see below) | Apple |
@@ -144,6 +147,38 @@ Usage is charged per successful request: the upstream's `duration`
 `byte_rate`), else file bytes / 16000 (128 kbit/s), rounded up to whole
 seconds. The quota is checked before a request starts, so the last request of
 the day may run over. Audio and transcripts are never logged.
+
+### Recordings
+
+Server-side audio history for accounts entitled to hosted STT (same bearer
+and allowlist), so any device can list, play and re-transcribe it. On when
+hosted STT is configured and `WHISPERA_RECORDINGS_DIR` is not `off`;
+`/v1/health` then reports `"recordings": true`. Every recording belongs to
+one account; another account's id is `404 not_found`.
+
+- Hosted transcription with request header `X-Whispera-Keep-Audio: 1` stores
+  the upload, the transcript (JSON `text`, or a `text/*` body) and metadata
+  when the upstream answers 200, and returns `X-Whispera-Recording-Id: rec_…`
+  (`engine: "hosted"`). Over the storage budget the transcription still
+  succeeds, without the header.
+- `POST /v1/recordings` (multipart): `file` (required, same size cap as
+  hosted STT), optional `text`, `engine` (default `unknown`), `language`,
+  `created_at` (RFC 3339, default now), `client_id` (idempotent per account:
+  a known one returns the existing record with `200`). `201` with the record;
+  `507 storage_full` over the budget.
+- `GET /v1/recordings?limit=50&cursor=…` (limit 1..200): `{"data":[record…],"next_cursor":string|null}`, newest `created_at` first.
+- `GET /v1/recordings/{id}`: the record. `GET /v1/recordings/{id}/audio`: the
+  audio with its `Content-Type`; a single `Range: bytes=…` gives `206`.
+- `POST /v1/recordings/{id}/transcribe` with JSON `{"model"?, "language"?, "response_format"?: "json"|"verbose_json"}`
+  (model default `deepdml/faster-whisper-large-v3-turbo-ct2`): re-runs hosted
+  STT on the stored audio (daily quota and concurrency apply), stores the new
+  text/model/language and returns the updated record.
+- `DELETE /v1/recordings/{id}`: `204`, file and row.
+
+A record: `{"id","client_id"|null,"created_at":"RFC 3339","duration_s":number|null,"bytes","content_type","engine","model"|null,"language"|null,"text"|null}`.
+`duration_s` comes from the upstream (`verbose_json`) or the WAV header, else null.
+Audio is stored at `{dir}/{account_id}/{recording_id}`; transcripts and audio
+are never logged.
 
 ### Account auth: static tokens
 
@@ -279,7 +314,7 @@ All bodies are JSON. Errors use one envelope:
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| `GET /v1/health` | — | — | `200 {"ok","service","version","protocol":1,"server_time","apns":"configured"\|"unconfigured","relay_url"?,"stt"?:true}` |
+| `GET /v1/health` | — | — | `200 {"ok","service","version","protocol":1,"server_time","apns":"configured"\|"unconfigured","relay_url"?,"stt"?:true,"recordings"?:true}` |
 | `POST /v1/devices` | account | `{"name","platform":"ios"\|"macos"\|"linux"\|"other","link_pubkey","approve_pubkey"?,"kem_pubkey"?,"apns"?:{"token","env":"sandbox"\|"production"},"role"?:"host"}` | `201` device (with `"role":"host"` for a host; omitted otherwise); `403 forbidden` for a host from an account not on the host-owner list |
 | `GET /v1/devices` | account | — | `200 {"devices":[device…]}` (revoked ones included, with `revoked_at`) |
 | `DELETE /v1/devices/{id}` | account | — | `204`; `404` if not an active device of this account. Drops its mail and push token, ends its streams. |

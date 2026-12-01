@@ -73,3 +73,9 @@ max_wait_s = 30
 # upstream_url = "http://speaches:8000/v1"
 # accounts = ["static|me"]
 # daily_seconds = 3600
+
+# Server-side recordings (needs [stt]); dir = "off" disables.
+# [recordings]
+# dir = "/var/lib/whispera/recordings"
+# retention_days = 30
+# max_bytes_per_account = 2147483648

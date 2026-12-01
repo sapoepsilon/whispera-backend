@@ -20,6 +20,10 @@
 //! | POST | `/v1/stt/audio/transcriptions` | account bearer + hosted-STT entitlement |
 //! | POST | `/v1/stt/audio/translations` | account bearer + hosted-STT entitlement |
 //! | GET | `/v1/stt/models` | account bearer + hosted-STT entitlement |
+//! | POST, GET | `/v1/recordings` | account bearer + hosted-STT entitlement |
+//! | GET, DELETE | `/v1/recordings/{id}` | account bearer + hosted-STT entitlement |
+//! | GET | `/v1/recordings/{id}/audio` | account bearer + hosted-STT entitlement |
+//! | POST | `/v1/recordings/{id}/transcribe` | account bearer + hosted-STT entitlement |
 //! | GET | `/internal/v1/devices/{id}` | WLADM1 admin HMAC (edge relay only) |
 //! | POST | `/internal/v1/relay/presence` | WLADM1 admin HMAC (edge relay only) |
 //! | POST | `/internal/v1/relay/wake` | WLADM1 admin HMAC (edge relay only) |
@@ -33,7 +37,8 @@
 //!
 //! The `/internal/v1/*` routes exist only when the edge-relay admin secret is
 //! configured (see [`relay_edge`]); the `/v1/stt/*` routes only when an STT
-//! upstream is configured (see [`stt_proxy`]).
+//! upstream is configured (see [`stt_proxy`]); `/v1/recordings*` only when
+//! hosted STT and a recordings directory are configured (see [`recordings`]).
 //!
 //! `/v1/notify` kinds: absent (legacy generic alert), `approval`,
 //! `approval.resolved`, `agent.event` (sealed required) and
@@ -46,6 +51,7 @@ pub mod entitlements;
 pub mod hosts;
 pub mod presence;
 pub mod ratelimit;
+pub mod recordings;
 pub mod relay_edge;
 pub mod stt_proxy;
 
@@ -256,6 +262,8 @@ pub struct AppState {
     pub host_owners: Arc<HostOwners>,
     /// Hosted STT passthrough (off unless an upstream is configured).
     pub stt: Arc<stt_proxy::Stt>,
+    /// Server-side recordings (off unless hosted STT and a directory are set).
+    pub recordings: Arc<recordings::Recordings>,
 }
 
 /// Default `/v1/notify` quota per sender device: 30/min, burst 10.
@@ -283,6 +291,8 @@ pub struct Settings {
     pub host_owners: HostOwners,
     /// Hosted STT passthrough; default = off.
     pub stt: stt_proxy::SttSettings,
+    /// Server-side recordings; default = off.
+    pub recordings: recordings::RecordingsSettings,
 }
 
 impl Default for Settings {
@@ -301,6 +311,7 @@ impl Default for Settings {
             edge: relay_edge::EdgeSettings::default(),
             host_owners: HostOwners::default(),
             stt: stt_proxy::SttSettings::default(),
+            recordings: recordings::RecordingsSettings::default(),
         }
     }
 }
@@ -321,6 +332,7 @@ impl Settings {
             edge: c.relay_edge_settings.clone(),
             host_owners: c.host_owners.clone(),
             stt: c.stt_settings.clone(),
+            recordings: c.recordings_settings.clone(),
         }
     }
 }
@@ -350,6 +362,10 @@ impl AppState {
             mac_unreachable_tick: Duration::from_secs(s.mac_unreachable_tick_secs),
             edge: Arc::new(relay_edge::Edge::new(s.edge)),
             host_owners: Arc::new(s.host_owners),
+            recordings: Arc::new(recordings::Recordings::new(
+                s.recordings,
+                s.stt.upstream_url.is_some(),
+            )),
             stt: Arc::new(stt_proxy::Stt::new(s.stt)),
         }
     }
@@ -363,6 +379,9 @@ pub fn router(state: AppState) -> Router {
     }
     if state.stt.enabled() {
         app = app.merge(stt_proxy::routes());
+    }
+    if state.recordings.enabled() {
+        app = app.merge(recordings::routes());
     }
     app.route("/v1/health", get(health))
         .route("/v1/devices", post(register_device).get(list_devices))
@@ -389,6 +408,16 @@ pub fn router(state: AppState) -> Router {
 /// watcher ([`spawn_mac_watcher`]) unless its period is zero.
 pub fn spawn_maintenance(state: AppState) -> tokio::task::JoinHandle<()> {
     spawn_mac_watcher(state.clone(), state.mac_unreachable_tick);
+    if state.recordings.enabled() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(recordings::SWEEP_EVERY);
+            loop {
+                tick.tick().await;
+                recordings::sweep(&st, now()).await;
+            }
+        });
+    }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
@@ -502,6 +531,7 @@ async fn health(State(state): State<AppState>) -> Response {
         .into(),
         relay_url: state.edge.settings.public_url.clone(),
         stt: state.stt.enabled(),
+        recordings: state.recordings.enabled(),
     };
     let status = if db_ok {
         StatusCode::OK

@@ -49,6 +49,7 @@ use whispera_proto::ErrorCode;
 use whispera_store::Account;
 
 use crate::entitlements::account_can_use_hosted_stt;
+use crate::recordings::{self, TempFile, KEEP_AUDIO_HEADER, RECORDING_ID_HEADER};
 use crate::{account, now, ApiError, AppState, HostOwners};
 
 /// Upstream model ids offered by default.
@@ -66,12 +67,12 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Duration estimate for non-WAV uploads when the upstream reports none.
 pub const FALLBACK_BYTES_PER_SECOND: u64 = 16_000;
 
-const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const WAV_HEAD_BYTES: usize = 4096;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const WAV_HEAD_BYTES: usize = 4096;
 const MAX_MODEL_FIELD_BYTES: usize = 256;
 const BUSY_RETRY_AFTER_S: u64 = 2;
 const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
-const DAY_S: i64 = 86_400;
+pub(crate) const DAY_S: i64 = 86_400;
 
 /// Effective hosted STT settings (see [`crate::config::SttConfig`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -109,7 +110,7 @@ impl Default for SttSettings {
 /// Runtime state: HTTP client and concurrency accounting.
 pub struct Stt {
     pub settings: SttSettings,
-    client: reqwest::Client,
+    pub(crate) client: reqwest::Client,
     global: Arc<Semaphore>,
     per_account: Mutex<HashMap<String, usize>>,
 }
@@ -150,7 +151,7 @@ impl Stt {
 }
 
 /// One in-flight request: releases its global permit and per-account count on drop.
-struct Slot {
+pub(crate) struct Slot {
     stt: Arc<Stt>,
     account_id: String,
     _permit: OwnedSemaphorePermit,
@@ -181,7 +182,7 @@ pub fn routes() -> Router<AppState> {
 
 // ---------------------------------------------------------------- errors
 
-fn with_retry_after(err: ApiError, secs: u64) -> Response {
+pub(crate) fn with_retry_after(err: ApiError, secs: u64) -> Response {
     let mut r = err.into_response();
     r.headers_mut().insert(
         header::RETRY_AFTER,
@@ -228,6 +229,11 @@ struct Verdict {
     model: String,
     file_bytes: u64,
     head: Vec<u8>,
+    language: Option<String>,
+    file_type: Option<String>,
+    file_name: Option<String>,
+    /// The uploaded file on disk when the client asked to keep it.
+    kept: Option<TempFile>,
 }
 
 #[derive(Default)]
@@ -260,7 +266,7 @@ async fn translations(State(state): State<AppState>, headers: HeaderMap, body: B
 /// Authenticate and check the hosted-STT entitlement.
 // The error is a ready-made response on a cold path; boxing it buys nothing.
 #[allow(clippy::result_large_err)]
-async fn entitled(state: &AppState, headers: &HeaderMap) -> Result<Account, Response> {
+pub(crate) async fn entitled(state: &AppState, headers: &HeaderMap) -> Result<Account, Response> {
     let acct = account(state, headers)
         .await
         .map_err(IntoResponse::into_response)?;
@@ -275,7 +281,7 @@ async fn entitled(state: &AppState, headers: &HeaderMap) -> Result<Account, Resp
     Ok(acct)
 }
 
-fn unavailable(e: &reqwest::Error) -> ApiError {
+pub(crate) fn unavailable(e: &reqwest::Error) -> ApiError {
     if e.is_timeout() {
         ApiError::new(
             ErrorCode::UpstreamTimeout,
@@ -287,6 +293,45 @@ fn unavailable(e: &reqwest::Error) -> ApiError {
             "speech-to-text server unavailable",
         )
     }
+}
+
+/// Check the daily quota and take a concurrency slot for `acct`.
+/// Returns the slot (release by dropping) and the current UTC day.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn admit(state: &AppState, acct: &Account) -> Result<(Slot, i64), Response> {
+    let stt = &state.stt;
+    let t = now();
+    let day = t / DAY_S;
+    let daily = stt.settings.daily_seconds;
+    if daily > 0 {
+        let used = state
+            .store
+            .stt_seconds_used(&acct.id, day)
+            .await
+            .map_err(|e| ApiError::from(e).into_response())?;
+        if used >= daily {
+            tracing::info!(account = %acct.id, used_s = used, "stt daily quota exhausted");
+            let reset = (DAY_S - t.rem_euclid(DAY_S)) as u64;
+            return Err(with_retry_after(
+                ApiError::new(
+                    ErrorCode::QuotaExceeded,
+                    format!("daily speech-to-text quota of {daily} s used up; resets at 00:00 UTC"),
+                ),
+                reset,
+            ));
+        }
+    }
+    let slot = stt.acquire(&acct.id).ok_or_else(|| {
+        tracing::info!(account = %acct.id, "stt busy");
+        with_retry_after(
+            ApiError::new(
+                ErrorCode::RateLimited,
+                "too many concurrent speech-to-text requests",
+            ),
+            BUSY_RETRY_AFTER_S,
+        )
+    })?;
+    Ok((slot, day))
 }
 
 #[allow(clippy::result_large_err)]
@@ -323,37 +368,12 @@ async fn forward(
         return Err(Reject::TooLarge.into_api(max).into_response());
     }
 
-    let t = now();
-    let day = t / DAY_S;
-    let daily = stt.settings.daily_seconds;
-    if daily > 0 {
-        let used = state
-            .store
-            .stt_seconds_used(&acct.id, day)
-            .await
-            .map_err(|e| ApiError::from(e).into_response())?;
-        if used >= daily {
-            tracing::info!(account = %acct.id, used_s = used, "stt daily quota exhausted");
-            let reset = (DAY_S - t.rem_euclid(DAY_S)) as u64;
-            return Err(with_retry_after(
-                ApiError::new(
-                    ErrorCode::QuotaExceeded,
-                    format!("daily speech-to-text quota of {daily} s used up; resets at 00:00 UTC"),
-                ),
-                reset,
-            ));
-        }
-    }
-    let _slot = stt.acquire(&acct.id).ok_or_else(|| {
-        tracing::info!(account = %acct.id, "stt busy");
-        with_retry_after(
-            ApiError::new(
-                ErrorCode::RateLimited,
-                "too many concurrent speech-to-text requests",
-            ),
-            BUSY_RETRY_AFTER_S,
-        )
-    })?;
+    let keep = state.recordings.enabled()
+        && headers
+            .get(KEEP_AUDIO_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1");
+    let (_slot, day) = admit(&state, &acct).await?;
 
     let shared: SharedRef = Arc::default();
     let (tx, rx) = mpsc::channel(8);
@@ -362,6 +382,7 @@ async fn forward(
         boundary,
         stt.settings.models.clone(),
         shared.clone(),
+        keep.then(|| state.recordings.temp_file()).flatten(),
     ));
     let upload = upload_stream(body.into_data_stream(), tx, inspector, shared.clone(), max);
     let mut req = stt
@@ -426,17 +447,47 @@ async fn forward(
         .into_response());
     }
 
-    let model = verdict.as_ref().map(|v| v.model.as_str());
+    let mut verdict = verdict;
+    let model = verdict.as_ref().map(|v| v.model.clone());
     let mut audio_s = None;
+    let mut recording_id = None;
     if status.is_success() {
-        let secs = charged_seconds(&bytes, resp_ctype.as_ref(), verdict.as_ref());
+        let head = verdict.as_ref().map(|v| (v.head.as_slice(), v.file_bytes));
+        let secs = charged_seconds(&bytes, resp_ctype.as_ref(), head);
         audio_s = Some(secs);
         if let Err(e) = state.store.add_stt_seconds(&acct.id, day, secs).await {
             tracing::error!(account = %acct.id, error = %e, "stt usage not recorded");
         }
+        if let Some(v) = verdict.as_mut() {
+            if let Some(tmp) = v.kept.take() {
+                let duration_s = upstream_duration(&bytes, resp_ctype.as_ref())
+                    .or_else(|| wav_seconds(&v.head, v.file_bytes));
+                let kept = recordings::KeptUpload {
+                    file: tmp,
+                    bytes: v.file_bytes,
+                    head: &v.head,
+                    declared_type: v.file_type.as_deref(),
+                    file_name: v.file_name.as_deref(),
+                    model: &v.model,
+                    language: v
+                        .language
+                        .clone()
+                        .or_else(|| recordings::response_language(&bytes, resp_ctype.as_ref())),
+                    text: recordings::transcript_text(&bytes, resp_ctype.as_ref()),
+                    duration_s,
+                };
+                recording_id = recordings::keep_hosted(&state, &acct, kept).await;
+            }
+        }
     }
-    log_done(status.as_u16(), audio_s, model);
+    drop(verdict);
+    log_done(status.as_u16(), audio_s, model.as_deref());
     let mut out = Response::new(Body::from(bytes));
+    if let Some(id) = recording_id {
+        if let Ok(v) = HeaderValue::from_str(&id) {
+            out.headers_mut().insert(RECORDING_ID_HEADER, v);
+        }
+    }
     *out.status_mut() = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if let Some(ct) = resp_ctype {
         out.headers_mut().insert(header::CONTENT_TYPE, ct);
@@ -444,7 +495,10 @@ async fn forward(
     Ok(out)
 }
 
-async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Bytes, ApiError> {
+pub(crate) async fn read_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<Bytes, ApiError> {
     let mut buf = Vec::new();
     loop {
         match resp.chunk().await {
@@ -631,6 +685,7 @@ async fn inspect(
     boundary: String,
     allowed: Vec<String>,
     shared: SharedRef,
+    mut keep: Option<TempFile>,
 ) -> Result<Verdict, Reject> {
     let stream =
         futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
@@ -656,13 +711,34 @@ async fn inspect(
                 return Err(r);
             }
             model = Some(m);
+        } else if name == "language" {
+            let raw = small_field(&mut field, MAX_MODEL_FIELD_BYTES).await?;
+            let l = String::from_utf8_lossy(&raw).trim().to_string();
+            v.language = (!l.is_empty()).then_some(l);
         } else if name == "file" {
             has_file = true;
+            v.file_type = field.content_type().map(|m| m.essence_str().to_string());
+            v.file_name = field.file_name().map(str::to_owned);
+            let mut sink = match keep {
+                Some(ref t) => t.create().await,
+                None => None,
+            };
             while let Some(c) = field.chunk().await.map_err(malformed)? {
+                if let Some(f) = sink.as_mut() {
+                    if tokio::io::AsyncWriteExt::write_all(f, &c).await.is_err() {
+                        tracing::warn!("keep-audio temp write failed; recording not kept");
+                        sink = None;
+                    }
+                }
                 v.file_bytes += c.len() as u64;
                 if v.head.len() < WAV_HEAD_BYTES {
                     let take = (WAV_HEAD_BYTES - v.head.len()).min(c.len());
                     v.head.extend_from_slice(&c[..take]);
+                }
+            }
+            if let Some(mut f) = sink {
+                if tokio::io::AsyncWriteExt::flush(&mut f).await.is_ok() {
+                    v.kept = keep.take();
                 }
             }
         } else {
@@ -670,10 +746,28 @@ async fn inspect(
         }
     }
     v.model = model.ok_or(Reject::MissingModel)?;
+    if v.file_bytes == 0 {
+        v.kept = None;
+    }
     if !has_file {
         return Err(Reject::MissingFile);
     }
     Ok(v)
+}
+
+async fn small_field(field: &mut multer::Field<'_>, cap: usize) -> Result<Vec<u8>, Reject> {
+    let mut raw = Vec::new();
+    while let Some(c) = field
+        .chunk()
+        .await
+        .map_err(|e| Reject::Malformed(e.to_string()))?
+    {
+        if raw.len() + c.len() > cap {
+            return Err(Reject::Malformed("field too long".into()));
+        }
+        raw.extend_from_slice(&c);
+    }
+    Ok(raw)
 }
 
 // ---------------------------------------------------------------- duration
@@ -715,7 +809,7 @@ pub fn wav_seconds(head: &[u8], file_len: u64) -> Option<f64> {
     None
 }
 
-fn upstream_duration(body: &[u8], ctype: Option<&HeaderValue>) -> Option<f64> {
+pub(crate) fn upstream_duration(body: &[u8], ctype: Option<&HeaderValue>) -> Option<f64> {
     let is_json = ctype
         .and_then(|v| v.to_str().ok())
         .is_some_and(|c| c.contains("json"));
@@ -728,11 +822,17 @@ fn upstream_duration(body: &[u8], ctype: Option<&HeaderValue>) -> Option<f64> {
         .filter(|d| d.is_finite() && *d >= 0.0)
 }
 
-fn charged_seconds(body: &[u8], ctype: Option<&HeaderValue>, v: Option<&Verdict>) -> i64 {
+/// Seconds to charge: upstream `duration`, else the WAV header of the file
+/// (`head`, total size), else size / [`FALLBACK_BYTES_PER_SECOND`].
+pub(crate) fn charged_seconds(
+    body: &[u8],
+    ctype: Option<&HeaderValue>,
+    file: Option<(&[u8], u64)>,
+) -> i64 {
     let secs = upstream_duration(body, ctype)
-        .or_else(|| v.and_then(|v| wav_seconds(&v.head, v.file_bytes)))
+        .or_else(|| file.and_then(|(h, n)| wav_seconds(h, n)))
         .unwrap_or_else(|| {
-            v.map(|v| v.file_bytes).unwrap_or(0) as f64 / FALLBACK_BYTES_PER_SECOND as f64
+            file.map(|(_, n)| n).unwrap_or(0) as f64 / FALLBACK_BYTES_PER_SECOND as f64
         });
     (secs.ceil() as i64).max(1)
 }
@@ -779,25 +879,18 @@ mod tests {
     fn charge_prefers_upstream_then_wav_then_bytes() {
         let json_ct = HeaderValue::from_static("application/json");
         let h = wav(32_000, 16_000);
-        let v = Verdict {
-            model: "m".into(),
-            file_bytes: h.len() as u64 + 32_000,
-            head: h,
-        };
+        let n = h.len() as u64 + 32_000;
+        let v = (h.as_slice(), n);
         assert_eq!(
-            charged_seconds(br#"{"text":"x","duration":7.2}"#, Some(&json_ct), Some(&v)),
+            charged_seconds(br#"{"text":"x","duration":7.2}"#, Some(&json_ct), Some(v)),
             8
         );
         assert_eq!(
-            charged_seconds(br#"{"text":"x"}"#, Some(&json_ct), Some(&v)),
+            charged_seconds(br#"{"text":"x"}"#, Some(&json_ct), Some(v)),
             1
         );
-        let mp3 = Verdict {
-            model: "m".into(),
-            file_bytes: 160_000,
-            head: b"ID3".to_vec(),
-        };
-        assert_eq!(charged_seconds(b"hello", None, Some(&mp3)), 10);
+        let mp3: (&[u8], u64) = (b"ID3", 160_000);
+        assert_eq!(charged_seconds(b"hello", None, Some(mp3)), 10);
     }
 
     #[test]

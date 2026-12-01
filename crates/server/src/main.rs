@@ -135,6 +135,19 @@ async fn run() -> Result<(), String> {
         daily_seconds = stt.daily_seconds,
         "hosted stt"
     );
+    let rec = &cfg.recordings_settings;
+    let recordings_on = stt.upstream_url.is_some() && rec.dir.is_some();
+    if let (true, Some(dir)) = (recordings_on, &rec.dir) {
+        whispera_server::recordings::prepare_dir(dir)
+            .map_err(|e| format!("recordings dir {}: {e}", dir.display()))?;
+    }
+    tracing::info!(
+        enabled = recordings_on,
+        dir = %rec.dir.as_deref().map(|d| d.display().to_string()).unwrap_or_else(|| "-".into()),
+        retention_days = rec.retention_days,
+        max_bytes_per_account = rec.max_bytes_per_account,
+        "recordings"
+    );
     let state = AppState::new(store, auth, pusher, Settings::from_config(&cfg));
     spawn_maintenance(state.clone());
     whispera_server::relay_edge::spawn_full_sync(state.clone());

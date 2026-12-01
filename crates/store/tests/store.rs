@@ -345,3 +345,89 @@ async fn stt_usage_accumulates_per_account_and_day() {
         assert_eq!(s.stt_seconds_used("acc_a", 20_000).await.unwrap(), 12);
     }
 }
+
+fn rec(id: &str, account: &str, client: Option<&str>, ms: i64) -> whispera_store::Recording {
+    whispera_store::Recording {
+        id: id.into(),
+        account_id: account.into(),
+        client_id: client.map(String::from),
+        created_at_ms: ms,
+        stored_at: ms / 1000,
+        duration_s: Some(1.5),
+        bytes: 100,
+        content_type: "audio/wav".into(),
+        engine: "apple".into(),
+        model: None,
+        language: None,
+        text: Some("t".into()),
+    }
+}
+
+#[tokio::test]
+async fn recordings_crud_paging_and_idempotency() {
+    let (_dir, stores) = stores().await;
+    for s in stores {
+        assert!(s
+            .insert_recording(&rec("rec_a", "acc_1", Some("c1"), 1000))
+            .await
+            .unwrap());
+        assert!(!s
+            .insert_recording(&rec("rec_b", "acc_1", Some("c1"), 2000))
+            .await
+            .unwrap());
+        assert!(s
+            .insert_recording(&rec("rec_c", "acc_1", None, 3000))
+            .await
+            .unwrap());
+        assert!(s
+            .insert_recording(&rec("rec_d", "acc_1", None, 3000))
+            .await
+            .unwrap());
+        assert!(s
+            .insert_recording(&rec("rec_e", "acc_2", Some("c1"), 1000))
+            .await
+            .unwrap());
+        assert_eq!(s.recordings_bytes("acc_1").await.unwrap(), 300);
+        assert_eq!(s.recordings_bytes("acc_x").await.unwrap(), 0);
+        let got = s
+            .recording_by_client_id("acc_1", "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, rec("rec_a", "acc_1", Some("c1"), 1000));
+        assert!(s.get_recording("acc_2", "rec_a").await.unwrap().is_none());
+
+        let ids =
+            |v: Vec<whispera_store::Recording>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let p1 = s.list_recordings("acc_1", None, 2).await.unwrap();
+        assert_eq!(ids(p1.clone()), vec!["rec_d", "rec_c"]);
+        let last = p1.last().unwrap();
+        let p2 = s
+            .list_recordings("acc_1", Some((last.created_at_ms, &last.id)), 2)
+            .await
+            .unwrap();
+        assert_eq!(ids(p2), vec!["rec_a"]);
+
+        assert!(s
+            .update_recording_transcript("acc_1", "rec_c", Some("new"), Some("m"), None, None)
+            .await
+            .unwrap());
+        let c = s.get_recording("acc_1", "rec_c").await.unwrap().unwrap();
+        assert_eq!(c.text.as_deref(), Some("new"));
+        assert_eq!(c.duration_s, Some(1.5));
+        assert!(!s
+            .update_recording_transcript("acc_2", "rec_c", None, None, None, None)
+            .await
+            .unwrap());
+
+        assert_eq!(
+            s.expired_recordings(2, 10).await.unwrap(),
+            vec![
+                ("acc_1".to_string(), "rec_a".to_string()),
+                ("acc_2".to_string(), "rec_e".to_string())
+            ]
+        );
+        assert!(s.delete_recording("acc_1", "rec_a").await.unwrap());
+        assert!(!s.delete_recording("acc_1", "rec_a").await.unwrap());
+    }
+}

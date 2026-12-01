@@ -373,6 +373,9 @@ pub struct Health {
     /// Absent means it is not offered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stt: bool,
+    /// True when server-side recordings (`/v1/recordings`) are enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recordings: bool,
 }
 
 #[cfg(test)]
@@ -391,6 +394,7 @@ mod tests {
             apns: "unconfigured".into(),
             relay_url: None,
             stt: false,
+            recordings: false,
         };
         let v = serde_json::to_value(&h).unwrap();
         assert!(v.get("relay_url").is_none());

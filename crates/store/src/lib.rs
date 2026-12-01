@@ -2,7 +2,8 @@
 //!
 //! One [`Store`] wraps an `sqlx` pool over SQLite (default feature `sqlite`) or
 //! Postgres (feature `postgres`), selected at runtime from the database URL.
-//! Four tables: `accounts`, `devices`, `mailbox` and `unreachable_alerts`
+//! Tables: `accounts`, `devices`, `mailbox`, `unreachable_alerts`,
+//! `stt_usage` and `recordings`
 //! (see `migrations/`).
 //!
 //! The mailbox holds opaque sealed blobs only; this crate never looks inside.
@@ -68,6 +69,26 @@ pub struct Device {
     pub revoked_at: Option<i64>,
     /// Special role (`"host"`), `None` for an ordinary device.
     pub role: Option<String>,
+}
+
+/// A stored recording (audio on disk, indexed here).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recording {
+    pub id: String,
+    pub account_id: String,
+    /// Device-generated id; unique per account when present.
+    pub client_id: Option<String>,
+    /// When the audio was recorded (unix milliseconds).
+    pub created_at_ms: i64,
+    /// When the server stored it (unix seconds; drives retention).
+    pub stored_at: i64,
+    pub duration_s: Option<f64>,
+    pub bytes: i64,
+    pub content_type: String,
+    pub engine: String,
+    pub model: Option<String>,
+    pub language: Option<String>,
+    pub text: Option<String>,
 }
 
 /// [`Device::role`] value of a host device.
@@ -150,6 +171,26 @@ fn device_from_row(r: &AnyRow) -> Result<Device> {
         created_at: r.try_get("created_at")?,
         revoked_at: r.try_get("revoked_at")?,
         role: r.try_get("role")?,
+    })
+}
+
+const RECORDING_COLS: &str = "id, account_id, client_id, created_at_ms, stored_at, duration_s, \
+                              bytes, content_type, engine, model, language, text";
+
+fn recording_from_row(r: &AnyRow) -> Result<Recording> {
+    Ok(Recording {
+        id: r.try_get("id")?,
+        account_id: r.try_get("account_id")?,
+        client_id: r.try_get("client_id")?,
+        created_at_ms: r.try_get("created_at_ms")?,
+        stored_at: r.try_get("stored_at")?,
+        duration_s: r.try_get("duration_s")?,
+        bytes: r.try_get("bytes")?,
+        content_type: r.try_get("content_type")?,
+        engine: r.try_get("engine")?,
+        model: r.try_get("model")?,
+        language: r.try_get("language")?,
+        text: r.try_get("text")?,
     })
 }
 
@@ -295,6 +336,165 @@ impl Store {
         .execute(&self.pool)
         .await?;
         self.stt_seconds_used(account_id, day).await
+    }
+
+    // ---- recordings ----
+
+    /// Insert a recording. Returns false (and stores nothing) when the
+    /// account already has a recording with the same `client_id`.
+    pub async fn insert_recording(&self, r: &Recording) -> Result<bool> {
+        Ok(sqlx::query(&format!(
+            "INSERT INTO recordings ({RECORDING_COLS}) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING"
+        ))
+        .bind(&r.id)
+        .bind(&r.account_id)
+        .bind(&r.client_id)
+        .bind(r.created_at_ms)
+        .bind(r.stored_at)
+        .bind(r.duration_s)
+        .bind(r.bytes)
+        .bind(&r.content_type)
+        .bind(&r.engine)
+        .bind(&r.model)
+        .bind(&r.language)
+        .bind(&r.text)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// One of `account_id`'s recordings.
+    pub async fn get_recording(&self, account_id: &str, id: &str) -> Result<Option<Recording>> {
+        sqlx::query(&format!(
+            "SELECT {RECORDING_COLS} FROM recordings WHERE account_id = $1 AND id = $2"
+        ))
+        .bind(account_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(recording_from_row)
+        .transpose()
+    }
+
+    /// `account_id`'s recording with device-generated id `client_id`.
+    pub async fn recording_by_client_id(
+        &self,
+        account_id: &str,
+        client_id: &str,
+    ) -> Result<Option<Recording>> {
+        sqlx::query(&format!(
+            "SELECT {RECORDING_COLS} FROM recordings WHERE account_id = $1 AND client_id = $2"
+        ))
+        .bind(account_id)
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(recording_from_row)
+        .transpose()
+    }
+
+    /// Newest first (`created_at_ms`, then `id`, descending), strictly after
+    /// the `(created_at_ms, id)` cursor when given.
+    pub async fn list_recordings(
+        &self,
+        account_id: &str,
+        before: Option<(i64, &str)>,
+        limit: i64,
+    ) -> Result<Vec<Recording>> {
+        let (ms, id) = before.unwrap_or((i64::MAX, ""));
+        let q = format!(
+            "SELECT {RECORDING_COLS} FROM recordings WHERE account_id = $1 {} \
+             ORDER BY created_at_ms DESC, id DESC LIMIT $4",
+            if before.is_some() {
+                "AND (created_at_ms < $2 OR (created_at_ms = $2 AND id < $3))"
+            } else {
+                "AND $2 = $2 AND $3 = $3"
+            }
+        );
+        sqlx::query(&q)
+            .bind(account_id)
+            .bind(ms)
+            .bind(id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(recording_from_row)
+            .collect()
+    }
+
+    /// Replace a recording's transcript. Returns false if it does not exist.
+    pub async fn update_recording_transcript(
+        &self,
+        account_id: &str,
+        id: &str,
+        text: Option<&str>,
+        model: Option<&str>,
+        language: Option<&str>,
+        duration_s: Option<f64>,
+    ) -> Result<bool> {
+        Ok(sqlx::query(
+            "UPDATE recordings SET text = $1, model = $2, language = $3, \
+             duration_s = COALESCE($4, duration_s) WHERE account_id = $5 AND id = $6",
+        )
+        .bind(text)
+        .bind(model)
+        .bind(language)
+        .bind(duration_s)
+        .bind(account_id)
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// Delete one recording row. Returns false if it did not exist.
+    pub async fn delete_recording(&self, account_id: &str, id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query("DELETE FROM recordings WHERE account_id = $1 AND id = $2")
+                .bind(account_id)
+                .bind(id)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                > 0,
+        )
+    }
+
+    /// Total stored audio bytes of `account_id`.
+    pub async fn recordings_bytes(&self, account_id: &str) -> Result<i64> {
+        Ok(sqlx::query(
+            "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) AS total FROM recordings \
+             WHERE account_id = $1",
+        )
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?
+        .try_get("total")?)
+    }
+
+    /// Up to `limit` recordings stored before `stored_before` (unix seconds),
+    /// as `(account_id, id)`.
+    pub async fn expired_recordings(
+        &self,
+        stored_before: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
+        sqlx::query(
+            "SELECT account_id, id FROM recordings WHERE stored_at < $1 ORDER BY stored_at, id LIMIT $2",
+        )
+        .bind(stored_before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get("account_id")?, r.try_get("id")?)))
+        .collect()
     }
 
     // ---- devices ----

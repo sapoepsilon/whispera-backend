@@ -71,6 +71,7 @@ error_codes! {
     MailboxFull => ("mailbox_full", 429),
     QuotaExceeded => ("quota_exceeded", 429),
     SttUnavailable => ("stt_unavailable", 503),
+    StorageFull => ("storage_full", 507),
 }
 
 impl ErrorCode {
@@ -154,7 +155,7 @@ mod tests {
 
     #[test]
     fn mapping() {
-        assert_eq!(ErrorCode::ALL.len(), 34);
+        assert_eq!(ErrorCode::ALL.len(), 35);
         for &c in ErrorCode::ALL {
             assert_eq!(c.as_str().parse::<ErrorCode>(), Ok(c));
             assert_eq!(serde_json::to_value(c).unwrap(), json!(c.as_str()));

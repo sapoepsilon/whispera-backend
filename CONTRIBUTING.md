@@ -2,10 +2,12 @@
 
 Thanks for helping. Before you open a pull request:
 
-- Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`
-  and `cargo test --workspace`. CI runs the same checks.
+- Run the checks in `.github/workflows/ci.yml` (cargo fmt/clippy/test; for
+  `cloudflare/relay`, `npm run typecheck` and `npm test`).
+- Run `git config core.hooksPath .githooks` once: the `commit-msg` hook runs
+  `scripts/check-commit-text.sh`, which CI also runs on every PR.
 - Keep the server default-closed: no route may skip account or device auth
-  except `/v1/health`.
+  except `/v1/health` (enforced by `crates/server/tests/default_closed.rs`).
 - Never log secrets, bearer tokens, APNs keys, full APNs device tokens or relay
   ciphertext.
 

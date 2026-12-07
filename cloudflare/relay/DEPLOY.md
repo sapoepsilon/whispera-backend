@@ -6,13 +6,12 @@ WebSocket at `/v1/relay/ws`. The device registry, account auth, `/v1/notify` and
 origin (CT158, `https://api.mansurov.dev`). Contract: Worker <-> origin traffic is signed with the
 `WLADM1` HMAC (`RELAY_ADMIN_HMAC`); see `src/admin.ts` and `crates/server/src/relay_edge.rs`.
 
-Nothing here has been deployed, no DNS record exists, and no secret has been created. Every step
-below is for the owner. Never paste secret values into chat, tickets or commit messages.
+Every step below is for the owner. While `wrangler.jsonc` still holds `REPLACE_WITH_KV_NAMESPACE_ID`
+the Worker has not been deployed. Never paste secret values into chat, tickets or commit messages.
 
 ## 0. Before you start
 
-- Merge `feat/cloudflare-relay` (backend) once reviewed; it sits on `feat/push-events`.
-- Local checks:
+- Local checks (CI runs `typecheck` and `test` as the `relay` job):
   ```sh
   cd cloudflare/relay
   npm ci
@@ -96,7 +95,7 @@ WHISPERA_RELAY_EDGE_ADMIN_URL=https://relay.mansurov.dev
 RELAY_ADMIN_HMAC_FILE=/etc/whispera/relay-admin.hmac
 # WHISPERA_RELAY_EDGE_PUBLIC_URL stays unset: relay_url is not advertised yet.
 ```
-Deploy the `feat/cloudflare-relay` build of `whispera-server` and restart it. Check:
+Deploy a `whispera-server` build from `main` and restart it. Check:
 - origin log: `edge relay ... internal_routes=true device_webhook=true` and
   `edge device full sync done devices=N` (N = all devices, revoked included);
 - `wrangler tail`: `POST /admin/v1/devices 200`;
@@ -110,8 +109,9 @@ real hostnames.
 ## 7. Ship the clients
 
 Clients only use the edge when the origin's `/v1/health` advertises `relay_url`; without it they
-behave exactly as today. Ship the Mac helper first (always-on side), then iOS. Both branches pin
-an unpushed whispera-components commit: push `whispera-components` `feat/cloudflare-relay` first.
+behave exactly as today. Ship the Mac helper first (always-on side), then iOS. (As of 2026-12-06
+both client branches pinned an unpushed whispera-components `feat/cloudflare-relay` commit; push it
+first if that is still true.)
 
 ## 8. Cutover
 

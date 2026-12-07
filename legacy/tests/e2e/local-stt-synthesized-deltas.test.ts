@@ -227,7 +227,7 @@ describe.skipIf(!baseUrl)('synthesized-delta granularity against a real STT serv
       expect(isPrefix(normalizedWords(concatenated), normalizedWords(finalText))).toBe(true);
 
       // Measured, not asserted — printed so a human can read timing off a run;
-      // see DELTAS-RESULT.md for a recorded sample.
+      // a recorded sample was in legacy/DELTAS-RESULT.md (removed; see git history).
       // eslint-disable-next-line no-console
       console.info('[synthesized-deltas]', {
         timeToFirstDeltaMs: firstDelta.atMs - audioStartedAt,

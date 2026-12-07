@@ -75,6 +75,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: self-test
+        run: scripts/test-commit-text.sh
       - name: commits in this PR / push
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

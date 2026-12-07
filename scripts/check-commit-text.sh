@@ -6,7 +6,9 @@
 #   scripts/check-commit-text.sh --range <a>..<b>   # every commit in a git range
 set -euo pipefail
 
-PATTERN='claude|anthropic|co-authored-by'
+# Blocks only AI attribution, not plain mentions of Claude (CLAUDE.md, .claude/, Claude Code features).
+# Self-test: scripts/test-commit-text.sh
+PATTERN='co-authored-by:.*(claude|@anthropic\.com)|generated with \[?claude code|claude\.ai/code|^[[:space:]]*claude-session:|(^|[^[:alnum:]_])anthropic([^[:alnum:]_]|$)'
 
 clean() { # drop git comment lines and anything below the --verbose scissors line
   sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1"
